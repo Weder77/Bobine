@@ -34,6 +34,33 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      # The Flutter action calls unzip, gone from the Windows image in December
+      # 2026. The tar of Windows reads zip files: nothing is downloaded.
+      - name: Outil unzip
+        shell: bash
+        run: |
+          if command -v unzip; then exit 0; fi
+          mkdir -p "$RUNNER_TEMP/unzip"
+          cat > "$RUNNER_TEMP/unzip/unzip" <<'SCRIPT'
+          #!/bin/bash
+          # unzip [-q] [-o] archive [-d folder]
+          set -e
+          archive= folder=.
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -q|-o|-qo|-oq) ;;
+              -d) folder="$2"; shift ;;
+              -*) echo "unzip : option $1 non prévue" >&2; exit 10 ;;
+              *) archive="$1" ;;
+            esac
+            shift
+          done
+          mkdir -p "$folder"
+          exec /c/Windows/System32/tar.exe -xf "$archive" -C "$folder"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/unzip/unzip"
+          cygpath -w "$RUNNER_TEMP/unzip" >> "$GITHUB_PATH"
+
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
