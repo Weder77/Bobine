@@ -339,7 +339,9 @@ lib/
 │   ├── mdns.dart, ssdp.dart Recherche des Chromecast (mDNS) et des télés DLNA (SSDP, description UPnP)
 │   ├── chromecast.dart      Protocole Google Cast (TLS, messages protobuf) avec le lecteur par défaut de la télé
 │   ├── dlna.dart            Télés DLNA / UPnP (SOAP : AVTransport, RenderingControl)
-│   ├── relay.dart           Relais HTTP local : User-Agent, HLS réécrit, plages d'octets, fichiers locaux
+│   ├── relay.dart           Relais HTTP local : User-Agent, HLS réécrit, plages d'octets, fichiers locaux, sous-titres
+│   ├── cast_subtitles.dart  Sous-titres du film diffusé : pistes, choix, lecture en cours
+│   ├── subtitle_file.dart   Lecture des sous-titres d'un MKV ou d'un MP4 par morceaux (mkv_, mp4_, range_reader.dart)
 │   └── cast_service.dart    Session en cours, position, commandes, reprise sur l'ordinateur
 └── ui/              Accueil, Direct + guide, Films/Séries, fiches, recherche, profils, paramètres
 test/                Tests (analyseurs, import complet avec faux serveur, « Reprendre », lecteur, images, synchro, clés du compte)
