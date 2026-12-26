@@ -31,22 +31,31 @@ class Mp4Subtitles extends SubtitleFile {
       if (parts.length > SubtitleFile.maxTracks) break;
     }
 
-    // The start of each track says what it holds; only those of subtitles
-    // are read whole (the tables of the picture are megabytes long).
+    // What each track holds; only those of subtitles are read whole (the
+    // tables of the picture are megabytes long).
     final chapters = <int>{};
     final subs = <(int, _Box)>[];
     for (final p in parts) {
-      final d = await ahead.read(p.start, min(p.end - p.start, 2048));
-      final id = _trackId(d);
-      final tref = _child(d, 0, d.length, 'tref');
-      final chap = tref == null ? null : _child(d, tref.start, tref.end, 'chap');
-      for (var o = chap?.start ?? 0; o + 4 <= (chap?.end ?? 0); o += 4) {
-        chapters.add(_u32(d, o));
+      var id = 0;
+      var kind = '';
+      await for (final b in _boxes(ahead, p.start, p.end)) {
+        Future<Uint8List> read(int most) => ahead.read(b.start, min(b.end - b.start, most));
+        switch (b.type) {
+          case 'tkhd':
+            final d = await read(24);
+            id = _u32(d, d[0] == 1 ? 20 : 12);
+          case 'tref':
+            final d = await read(1024);
+            final chap = _child(d, 0, d.length, 'chap');
+            for (var o = chap?.start ?? 0; o + 4 <= min(chap?.end ?? 0, d.length); o += 4) {
+              chapters.add(_u32(d, o));
+            }
+          case 'mdia':
+            final hdlr = await _find(ahead, b.start, b.end, 'hdlr');
+            if (hdlr == null || hdlr.end - hdlr.start < 12) continue;
+            kind = _type(await ahead.read(hdlr.start, 12), 8);
+        }
       }
-      final mdia = _child(d, 0, d.length, 'mdia');
-      final hdlr = mdia == null ? null : _child(d, mdia.start, mdia.end, 'hdlr');
-      if (hdlr == null || hdlr.end - hdlr.start < 12) continue;
-      final kind = _type(d, hdlr.start + 8);
       if (const {'sbtl', 'subt', 'text', 'subp', 'clcp'}.contains(kind)) subs.add((id, p));
     }
     final out = <(SubtitleTrackInfo, List<SubtitleEntry>)>[];
@@ -168,11 +177,6 @@ class Mp4Subtitles extends SubtitleFile {
     }
     final text = srtToVtt(raw);
     return text == null ? null : SubtitleCue(entry.start, end, text, top: isTopPlaced(raw));
-  }
-
-  static int _trackId(Uint8List d) {
-    final b = _child(d, 0, d.length, 'tkhd');
-    return b == null ? 0 : _u32(d, b.start + (d[b.start] == 1 ? 20 : 12));
   }
 }
 

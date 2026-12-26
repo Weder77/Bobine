@@ -53,8 +53,47 @@ const _french = [
 Future<List<SubtitleCue>> _all(SubtitleFile f, int track, {Duration from = Duration.zero}) async =>
     (await f.readAll(track, from: from, known: {}, wanted: () => true))!;
 
+/// A file whose lines all hold [text].
+class _Lines extends SubtitleFile {
+  _Lines(this.text);
+  final String text;
+  int read = 0;
+  @override
+  List<SubtitleTrackInfo> get tracks => const [SubtitleTrackInfo(index: 0, kind: SubtitleKind.text)];
+  @override
+  Future<List<SubtitleEntry>> entries(int track) async => [
+    for (var i = 0; i < SubtitleFile.maxLines; i++)
+      SubtitleEntry(
+        start: Duration(seconds: i),
+        offset: i,
+      ),
+  ];
+  @override
+  Future<SubtitleCue?> line(int track, SubtitleEntry e, Duration end) async {
+    read++;
+    return SubtitleCue(e.start, end, text);
+  }
+}
+
 void main() {
   group('text', () {
+    test('braces and tags left open, or made to be slow, are read in one pass', () {
+      expect(srtToVtt(r'{\an8}Haut {note} {\i1}oui{\i0} {\i1 non'), r'Haut {note} <i>oui</i> {\i1 non');
+      expect(srtToVtt('1 < 2 <i>oui</i> < / b >non< i'), '1 &lt; 2 <i>oui</i> </b>non&lt; i');
+      expect(assToVtt(r'0,0,D,,0,0,0,,{note \i1}oui{*\i0} {non'), '<i>oui</i> {non');
+      expect(isTopPlaced(r'{\fs20\an8}x'), isTrue);
+      expect(isTopPlaced(r'{\an2}x \an8'), isFalse);
+
+      final clock = Stopwatch()..start();
+      const n = 20000;
+      for (final raw in ['{' * n, r'{\' * n, '<' * n, '<${' ' * n}', '</${' ' * n}i', '<i${' ' * n}']) {
+        srtToVtt(raw);
+        assToVtt('0,0,D,,0,0,0,,$raw');
+        isTopPlaced(raw);
+      }
+      expect(clock.elapsedMilliseconds, lessThan(1000));
+    });
+
     test('SubRip: italics kept, colours removed, the rest escaped', () {
       expect(srtToVtt('<i>oui</i> & <font color="red">non</font> <3'), '<i>oui</i> &amp; non &lt;3');
       expect(srtToVtt('a --> b'), 'a --&gt; b');
@@ -175,6 +214,18 @@ void main() {
       expect(f.tracks.single.kind, SubtitleKind.text);
       await expectLater(_all(f, 0), _fails(SubtitleException.noIndex));
       expect(r.reads, lessThan(6));
+    });
+
+    test('more text than any film has: given up before the memory fills', () async {
+      final file = _Lines('x' * 100000);
+      await expectLater(_all(file, 0), _fails(SubtitleException.broken));
+      expect(file.read * 100000, lessThanOrEqualTo(SubtitleFile.maxTextLength + 100000));
+    });
+
+    test('MP4: chapters are not subtitles, wherever the file says so', () async {
+      final f = await SubtitleFile.open(_fixture('subs_chapters.mp4'));
+      expect(f.tracks, hasLength(1));
+      expect((await _all(f, 0)).map((c) => c.text), isNot(contains(contains('Chapitre'))));
     });
 
     test('another kind of file has no tracks', () async {

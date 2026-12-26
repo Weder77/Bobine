@@ -7,6 +7,7 @@ import 'package:bobine/cast/cast_service.dart';
 import 'package:bobine/cast/cast_session.dart';
 import 'package:bobine/cast/cast_subtitles.dart';
 import 'package:bobine/cast/range_reader.dart';
+import 'package:bobine/cast/subtitle_text.dart';
 import 'package:bobine/core/language.dart';
 import 'package:bobine/data/models.dart';
 import 'package:bobine/player/cast_view.dart';
@@ -116,6 +117,23 @@ class HeldReader implements RangeReader {
   void release() {}
   @override
   void close() => _file.close();
+}
+
+/// Unreachable as long as [broken] says so.
+class _Broken implements RangeReader {
+  _Broken(this.broken);
+  final bool Function() broken;
+  final _file = FileRangeReader('test/fixtures/subs_mkvmerge.mkv');
+  @override
+  Future<Uint8List> read(int offset, int length) {
+    if (broken()) throw const SubtitleException(SubtitleException.network);
+    return _file.read(offset, length);
+  }
+
+  @override
+  void release() {}
+  @override
+  void close() {}
 }
 
 const _chromecast = CastDevice(
@@ -280,6 +298,57 @@ void main() {
       await tester.runAsync(cast.stop);
     });
 
+    testWidgets('the next minutes first: the rest is announced; a failed reading can be tried again', (tester) async {
+      late PlayingTv tv;
+      late HeldReader reader;
+      var broken = false;
+      final cast = CastService(
+        sessionFactory: (d) => tv = PlayingTv(d),
+        readerFor: (_) => broken ? _Broken(() => broken) : reader = HeldReader('test/fixtures/subs_mkvmerge.mkv', 12),
+      );
+      // From 20 s: the lines before come last.
+      await tester.runAsync(
+        () => cast.start(
+          _chromecast,
+          _film('http://h/movie/u/p/9.mkv'),
+          start: const Duration(seconds: 20),
+          subtitle: const SubtitlePick(1),
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: Stack(
+              children: [
+                CastRemoteView(cast: cast, image: null, onRetry: ({bool? viaRelay}) {}, onStop: () {}),
+                CastSubtitlesPanel(cast: cast, scale: 1, onScale: (_) {}, onClose: () {}),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+      await tester.pump();
+      expect(tv.shown, [CastSubtitles.partId(1)]);
+      expect(find.textContaining(RegExp(r'^Sous-titres : Français \(la suite arrive… \d+ %\)$')), findsOneWidget);
+      reader.gate.complete();
+      await settle(tester, cast);
+      expect(find.text('Sous-titres : Français'), findsOneWidget);
+      expect(find.text('Réessayer'), findsNothing);
+
+      broken = true;
+      await tester.runAsync(() => cast.load(_film('http://h/movie/u/p/10.mkv')));
+      await settle(tester, cast);
+      expect(find.text('Réessayer'), findsOneWidget);
+      broken = false;
+      final loads = tv.loads;
+      await tester.tap(find.text('Réessayer'));
+      await settle(tester, cast);
+      expect(tv.loads, loads + 1);
+      expect(find.text('Réessayer'), findsNothing);
+      await tester.runAsync(cast.stop);
+    });
+
     test('what is shown here goes along to the TV', () {
       const tracks = [
         SubtitleTrack('auto', null, null),
@@ -291,7 +360,11 @@ void main() {
         subtitleChoiceOf(tracks, '2'),
         isA<SubtitlePick>().having((p) => p.index, 'index', 1).having((p) => p.language, 'language', 'eng'),
       );
-      expect(subtitleChoiceOf(tracks, 'no'), isA<SubtitleOff>());
+      expect(subtitleChoiceOf(tracks, 'no'), isA<SubtitleOff>().having((o) => o.asked, 'asked', isFalse));
+      expect(
+        subtitleChoiceOf(tracks, 'no', turnedOff: true),
+        isA<SubtitleOff>().having((o) => o.asked, 'asked', isTrue),
+      );
       expect(subtitleChoiceOf(tracks, ''), isA<SubtitleOff>());
       expect(subtitleChoiceOf(tracks.sublist(0, 2), ''), isA<SubtitleAuto>());
     });

@@ -37,8 +37,24 @@ class SubtitleCue {
 /// Text of a subtitle block, whatever its encoding.
 String subtitleString(List<int> bytes) => chooseDecoder(bytes).convert(bytes);
 
+// A line comes from the film as it is, up to 256 KB: each is read in one
+// pass, whatever it holds. A pattern that starts again at every "{" or "<"
+// would freeze the app for minutes on a line made of them.
+
 /// Whether a line asks for the top of the picture (`{\an8}`).
-bool isTopPlaced(String raw) => RegExp(r'\{[^}]*\\an[789]').hasMatch(raw);
+bool isTopPlaced(String raw) => _braces(raw).any(RegExp(r'\\an[789]').hasMatch);
+
+/// The parts of [s] between braces.
+Iterable<String> _braces(String s) sync* {
+  var at = 0;
+  while (true) {
+    final open = s.indexOf('{', at);
+    final close = open < 0 ? -1 : s.indexOf('}', open);
+    if (close < 0) return;
+    yield s.substring(open, close);
+    at = close + 1;
+  }
+}
 
 /// WebVTT text of a SubRip line; null when nothing is left to show.
 String? srtToVtt(String raw) => _toVtt(raw);
@@ -53,44 +69,63 @@ String? assToVtt(String event) {
     if (at < 0) return null;
   }
   final text = event.substring(at + 1);
-  if (RegExp(r'\{[^}]*\\p[1-9]').hasMatch(text)) return null;
-  return _toVtt(
-    text
-        // Notes of the translator between braces are never shown.
-        .replaceAll(RegExp(r'\{[^}\\]*\}'), '')
-        .replaceAll(RegExp(r'\\[Nn]'), '\n')
-        .replaceAll(r'\h', ' '),
-  );
+  if (_braces(text).any(RegExp(r'\\p[1-9]').hasMatch)) return null;
+  // Whatever stands between braces is an order or a note, never shown.
+  return _toVtt(_styled(text, '{').replaceAll(RegExp(r'\\[Nn]'), '\n').replaceAll(r'\h', ' '));
 }
 
-final _override = RegExp(r'\{\\[^}]*\}');
 final _overrideStyle = RegExp(r'\\([ibu])([01])(?![0-9])');
-final _tag = RegExp(r'<\s*(/?)\s*(i|b|u|em|strong|s|strike|font|span|br)\b[^<>]*>', caseSensitive: false);
+final _tagName = RegExp(r'^(i|b|u|em|strong|s|strike|font|span|br)\b', caseSensitive: false);
+
+/// [s] with its parts between braces, those that begin with [opening],
+/// replaced by the italics, bold and underline they ask for.
+String _styled(String s, String opening) {
+  final out = StringBuffer();
+  var at = 0;
+  while (true) {
+    final open = s.indexOf(opening, at);
+    final close = open < 0 ? -1 : s.indexOf('}', open);
+    if (close < 0) break;
+    out.write(s.substring(at, open));
+    for (final m in _overrideStyle.allMatches(s.substring(open, close))) {
+      out.write(m[2] == '1' ? '<${m[1]}>' : '</${m[1]}>');
+    }
+    at = close + 1;
+  }
+  out.write(s.substring(at));
+  return out.toString();
+}
 
 String? _toVtt(String raw) {
-  final styled = raw
-      .replaceAll('\r\n', '\n')
-      .replaceAll('\r', '\n')
-      .replaceAll('\u0000', '')
-      .replaceAllMapped(
-        _override,
-        (m) => [for (final s in _overrideStyle.allMatches(m[0]!)) s[2] == '1' ? '<${s[1]}>' : '</${s[1]}>'].join(),
-      );
+  final styled = _styled(raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').replaceAll('\u0000', ''), r'{\');
   final out = StringBuffer();
   var last = 0;
-  for (final m in _tag.allMatches(styled)) {
-    out.write(_escape(styled.substring(last, m.start)));
-    last = m.end;
-    switch (m[2]!.toLowerCase()) {
-      case 'i' || 'em':
-        out.write('<${m[1]}i>');
-      case 'b' || 'strong':
-        out.write('<${m[1]}b>');
-      case 'u':
-        out.write('<${m[1]}u>');
-      case 'br':
-        out.write('\n');
+  var open = styled.indexOf('<');
+  while (open >= 0) {
+    // Up to the next "<" or ">": only the latter makes it a tag.
+    final next = styled.indexOf(RegExp('[<>]'), open + 1);
+    if (next < 0) break;
+    if (styled[next] == '<') {
+      open = next;
+      continue;
     }
+    var name = styled.substring(open + 1, next).trimLeft();
+    final slash = name.startsWith('/') ? '/' : '';
+    if (slash.isNotEmpty) name = name.substring(1).trimLeft();
+    final tag = _tagName.firstMatch(name)?[1]!.toLowerCase();
+    if (tag != null) {
+      out
+        ..write(_escape(styled.substring(last, open)))
+        ..write(switch (tag) {
+          'i' || 'em' => '<${slash}i>',
+          'b' || 'strong' => '<${slash}b>',
+          'u' => '<${slash}u>',
+          'br' => '\n',
+          _ => '',
+        });
+      last = next + 1;
+    }
+    open = styled.indexOf('<', next + 1);
   }
   out.write(_escape(styled.substring(last)));
   // An empty line would end the cue.

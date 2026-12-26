@@ -420,7 +420,7 @@ class ChromecastSession implements CastSession, CastTextSession {
     _emit(RemoteStatus(state: RemoteState.loading, volume: _status.volume));
     final reply = await _request(_transport!, CastNs.media, {
       'type': 'LOAD',
-      'autoplay': true,
+      'autoplay': !media.paused,
       if (start != null && !media.live && start.inSeconds > 0) 'currentTime': start.inMilliseconds / 1000,
       if (media.activeText != null) 'activeTrackIds': [media.activeText],
       'media': {

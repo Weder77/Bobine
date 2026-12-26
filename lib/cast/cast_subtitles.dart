@@ -16,8 +16,11 @@ class SubtitleAuto extends SubtitleChoice {
   const SubtitleAuto();
 }
 
+/// None. Not [asked] for: only true of the film it was seen on, the next one
+/// follows [SubtitleAuto].
 class SubtitleOff extends SubtitleChoice {
-  const SubtitleOff();
+  const SubtitleOff({this.asked = true});
+  final bool asked;
 }
 
 /// The track of rank [index] of the film; [language] finds it again in the

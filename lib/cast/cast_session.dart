@@ -61,6 +61,7 @@ class CastMedia {
     this.textTracks = const [],
     this.activeText,
     this.textScale = 1,
+    this.paused = false,
   });
 
   final String url;
@@ -78,6 +79,9 @@ class CastMedia {
 
   /// Size of the subtitles, 1 being the usual one.
   final double textScale;
+
+  /// Opened on its first picture, without playing.
+  final bool paused;
 }
 
 /// Subtitles sent beside the film (WebVTT).

@@ -33,10 +33,11 @@ String subtitleTrackLabel(SubtitleTrack t, int index) {
 
 /// What the TV is asked to show when the film goes from here to there: the
 /// track [selected] by mpv among [tracks] (its id, empty or "no" for none).
-SubtitleChoice subtitleChoiceOf(List<SubtitleTrack> tracks, String selected) {
+/// [turnedOff]: the user wanted none, rather than mpv finding none to show.
+SubtitleChoice subtitleChoiceOf(List<SubtitleTrack> tracks, String selected, {bool turnedOff = false}) {
   final subs = tracks.where((t) => t.id != 'auto' && t.id != 'no').toList();
   // Nothing opened here yet, or a film without subtitles: nothing was chosen.
   if (subs.isEmpty) return const SubtitleAuto();
   final i = subs.indexWhere((t) => t.id == selected);
-  return i < 0 ? const SubtitleOff() : SubtitlePick(i, language: subs[i].language);
+  return i < 0 ? SubtitleOff(asked: turnedOff) : SubtitlePick(i, language: subs[i].language);
 }

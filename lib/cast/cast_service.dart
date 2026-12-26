@@ -138,6 +138,7 @@ class CastService extends ChangeNotifier {
   int _hitsAtLoad = 0;
   bool _unreachedLogged = false;
   Duration? _lastStart;
+  bool _lastPaused = false;
 
   /// The TV has played what was last sent (its position can be trusted).
   bool _started = false;
@@ -261,7 +262,10 @@ class CastService extends ChangeNotifier {
   (PlayItem, Duration?)? _pending;
 
   /// Plays [it] on the connected TV (zapping, next episode).
-  Future<void> load(PlayItem it, {Duration? start}) async {
+  Future<void> load(PlayItem it, {Duration? start}) => _send(it, start);
+
+  /// [paused]: on the picture of [start], as it was.
+  Future<void> _send(PlayItem it, Duration? start, {bool paused = false}) async {
     if (_session == null) return;
     if (_connecting) {
       // Played as soon as the TV is connected (see [start]).
@@ -273,20 +277,22 @@ class CastService extends ChangeNotifier {
     final gen = _generation;
     final seq = ++_loadSeq;
     try {
-      await _load(it, start, gen, seq);
+      await _load(it, start, gen, seq, paused: paused);
     } catch (e) {
       if (gen == _generation && seq == _loadSeq) _fail(e);
     }
   }
 
-  Future<void> _load(PlayItem it, Duration? start, int gen, int seq) async {
+  Future<void> _load(PlayItem it, Duration? start, int gen, int seq, {bool paused = false}) async {
     final session = _session!;
     final d = _device!;
     _endWaiting();
+    _preparing = false;
     if (!it.canOpen) throw CastException(PlayerService.refusedMessage);
     bool current() => gen == _generation && seq == _loadSeq;
     item.value = it;
     _lastStart = start;
+    _lastPaused = paused;
     _started = false;
     _error = null;
     _loadedAt = DateTime.now();
@@ -295,12 +301,28 @@ class CastService extends ChangeNotifier {
 
     final address = castUrl(it.url, d.protocol);
     _viaRelay = isLocalMedia(address) || relayFor(d);
-    final host = session.localAddress;
-    if (_viaRelay && host == null) {
+    if (_viaRelay && session.localAddress == null) {
       throw CastException('Adresse de cet ordinateur introuvable sur le réseau de la télé.');
     }
-    await _prepareSubtitles(session, it, start, current);
+    try {
+      await _prepareSubtitles(session, it, start, current);
+      await _sendTo(session, d, it, address, start, current, paused: paused);
+    } finally {
+      if (current()) _preparing = false;
+    }
+  }
+
+  Future<void> _sendTo(
+    CastSession session,
+    CastDevice d,
+    PlayItem it,
+    String address,
+    Duration? start,
+    bool Function() current, {
+    required bool paused,
+  }) async {
     if (!current()) return;
+    final host = session.localAddress;
     final (title, subtitle) = describe?.call(it) ?? (it.title, it.subtitle);
     // A TV that answers "Illegal MIME-type" (714) gets the other spellings
     // of the same format it may know.
@@ -327,12 +349,15 @@ class CastService extends ChangeNotifier {
         textTracks: texts,
         activeText: texts.isEmpty ? null : _subs?.readyId,
         textScale: subtitleScale?.call() ?? 1,
+        paused: paused,
       );
       final via = _viaRelay ? ' (relais ${Uri.parse(url).authority})' : '';
       debugPrint('Cast : ${d.kindLabel} « ${d.name} » ← ${redactCredentials(address)}$via');
       final from = it.isLive ? null : start;
       _sent = true;
       _shownText = texts.isEmpty ? null : _subs?.readyId;
+      // From now on, what the TV says is about this film.
+      _preparing = false;
       try {
         await session.load(media(texts), start: from);
         return;
@@ -366,7 +391,8 @@ class CastService extends ChangeNotifier {
   /// Film [_choice] was made for.
   String? _choiceUrl;
 
-  /// The film waits: its header, then its subtitles, are being read.
+  /// The film is not sent yet: its header, then its subtitles, are being
+  /// read. What the TV says is about the one before.
   bool _preparing = false;
   Completer<void>? _skip;
 
@@ -390,9 +416,13 @@ class CastService extends ChangeNotifier {
     final spare = spareConnection?.call(it) ?? true;
     _preparing = true;
     try {
-      // The TV still reads the film before.
-      if (!spare && _sent) await session.stop().timeout(const Duration(seconds: 4)).catchError((Object _) {});
-      if (!current()) return;
+      // The TV still reads the film before. While it opens one, it cannot be
+      // told to stop: the relay lets go of the provider for it.
+      if (!spare && _sent) {
+        await session.stop().timeout(const Duration(seconds: 4)).catchError((Object _) {});
+        if (!current()) return;
+        _relay.cut();
+      }
       await subs.open(timeout: const Duration(seconds: 8));
       if (!current()) return;
       subs.choose(_pick(subs));
@@ -406,7 +436,6 @@ class CastService extends ChangeNotifier {
       await Future.any([reading, skip.future]);
     } finally {
       if (current()) {
-        _preparing = false;
         _skip = null;
         _loadedAt = DateTime.now();
         notifyListeners();
@@ -425,7 +454,7 @@ class CastService extends ChangeNotifier {
 
   int? _pick(CastSubtitles subs) {
     switch (_choice) {
-      case SubtitleOff():
+      case SubtitleOff(:final asked) when asked || _choiceUrl == subs.url:
         return null;
       case SubtitlePick(:final index, :final language) when _choiceUrl == subs.url:
         // The film knows the language when the player did not.
@@ -439,7 +468,7 @@ class CastService extends ChangeNotifier {
           _choiceUrl = subs.url;
         }
         return same;
-      case SubtitleAuto():
+      case SubtitleOff() || SubtitleAuto():
         return subs.find((subtitleLanguages?.call() ?? '').split(',')) ??
             subs.tracks.where((t) => t.isDefault).firstOrNull?.index;
     }
@@ -499,14 +528,22 @@ class CastService extends ChangeNotifier {
     subs.choose(track);
     notifyListeners();
     // Nothing to wait for any more, or something else.
-    if (waitingForSubtitles) return subs.complete ? _endWaiting() : load(it, start: _lastStart);
+    if (waitingForSubtitles) return subs.complete ? _endWaiting() : _send(it, _lastStart, paused: _lastPaused);
     await _syncText();
     if (subs.complete || !identical(subs, _subs)) return;
     final from = _resumeAt;
     if (spareConnection?.call(it) ?? true) return subs.read(from ?? Duration.zero);
     // A single connection: the film gives it back while they are read, then
     // goes on from where it was.
-    await load(it, start: from);
+    await _send(it, from, paused: _status.state == RemoteState.paused);
+  }
+
+  /// Reads again which subtitles the film has, after a failure. The TV only
+  /// learns of them with the film: it is sent again, at the same place.
+  Future<void> reopenSubtitles() async {
+    final it = item.value;
+    if (it == null || _subs == null) return;
+    await _send(it, _resumeAt, paused: _status.state == RemoteState.paused);
   }
 
   /// Starts the film without waiting for its subtitles.
@@ -523,7 +560,6 @@ class CastService extends ChangeNotifier {
   void _endWaiting() {
     final skip = _skip;
     _skip = null;
-    _preparing = false;
     if (skip != null && !skip.isCompleted) skip.complete();
   }
 
@@ -568,6 +604,7 @@ class CastService extends ChangeNotifier {
   Future<void> _disconnect({required bool stopRemote, bool wait = false}) async {
     _generation++;
     _endWaiting();
+    _preparing = false;
     _subs?.stop();
     _poll?.cancel();
     _poll = null;
@@ -634,20 +671,22 @@ class CastService extends ChangeNotifier {
   }
 
   void _setStatus(RemoteStatus s) {
+    if (_preparing) {
+      // Still about the film before, but for the connection itself. A player
+      // that left the screen of the TV is opened again with the film.
+      if (s.state != RemoteState.error || !_isLost(s)) return;
+      s = RemoteStatus(state: s.state, error: s.error, volume: s.volume, position: _status.position);
+    }
     // The TV gave up opening the stream without ever asking for it.
-    if (s.state == RemoteState.error &&
-        _error == null &&
-        _status.state == RemoteState.loading &&
-        !(s.error ?? '').startsWith('Connexion perdue')) {
+    if (s.state == RemoteState.error && _error == null && _status.state == RemoteState.loading && !_isLost(s)) {
       final why = _unreached;
       if (why != null) s = s.copyWith(error: why);
     }
     if (_error != null && s.state != RemoteState.playing) return;
-    // Still about the film before.
-    if (_preparing && s.state != RemoteState.error) return;
     // Just after a seek, the TV may still report the old position.
     if (DateTime.now().isBefore(_holdUntil) && s.state != RemoteState.error) s = s.copyWith(position: position);
     final before = _status.state;
+    final starts = !_started && s.state == RemoteState.playing;
     _status = s;
     if (s.state == RemoteState.playing) {
       _error = null;
@@ -655,8 +694,10 @@ class CastService extends ChangeNotifier {
     }
     if (s.state == RemoteState.ended && before != RemoteState.ended) _ended++;
     notifyListeners();
-    if (s.state == RemoteState.playing && before != RemoteState.playing) unawaited(_syncText());
+    if (starts || s.state == RemoteState.playing && before != RemoteState.playing) unawaited(_syncText());
   }
+
+  static bool _isLost(RemoteStatus s) => (s.error ?? '').startsWith('Connexion perdue');
 
   void _fail(Object e) {
     final message = e is CastException ? e.message : "La diffusion a échoué.";
@@ -680,13 +721,17 @@ class CastService extends ChangeNotifier {
 
   // ------------------------------------------------------------- controls
 
+  // Nothing to act on while the film is not sent (see [_preparing]).
+
   Future<void> play() async {
+    if (_preparing) return;
     _status = _status.copyWith(state: RemoteState.playing, position: position);
     notifyListeners();
     await _guard((s) => s.play());
   }
 
   Future<void> pause() async {
+    if (_preparing) return;
     _status = _status.copyWith(state: RemoteState.paused, position: position);
     notifyListeners();
     await _guard((s) => s.pause());
@@ -697,7 +742,7 @@ class CastService extends ChangeNotifier {
 
   Future<void> seekTo(Duration to) async {
     final it = item.value;
-    if (it == null || it.isLive) return;
+    if (it == null || it.isLive || _preparing) return;
     var target = to.isNegative ? Duration.zero : to;
     final d = duration;
     if (d != null && target > d) target = d;

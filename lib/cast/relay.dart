@@ -93,6 +93,19 @@ class CastRelay {
   /// Forgets every published address (requests already running finish).
   void clear() => _routes.clear();
 
+  /// Forgets every address and ends the requests running: the provider is
+  /// let go at once, even by a TV that has not heard it should stop.
+  void cut() {
+    clear();
+    _cuts++;
+    for (final end in _running.toList()) {
+      end();
+    }
+  }
+
+  int _cuts = 0;
+  final _running = <void Function()>{};
+
   /// The cast ended: nothing is served any more until the next one (the
   /// servers stayed open until the app closed).
   Future<void> stopServing() async {
@@ -192,6 +205,7 @@ class CastRelay {
 
   Future<void> _proxy(HttpRequest req, _Route route, Uri uri, {required String token, required bool main}) async {
     final res = req.response;
+    final cuts = _cuts;
     final head = req.method == 'HEAD';
     final range = req.headers.value(HttpHeaders.rangeHeader);
     var upRes = await _open(uri, route, head ? 'HEAD' : 'GET', range);
@@ -276,7 +290,7 @@ class CastRelay {
       unawaited(upRes.listen(null).cancel().catchError((_) {}));
       return res.close();
     }
-    await _pipe(upRes, res);
+    await _pipe(upRes, res, cuts: cuts);
   }
 
   /// One line per request of the TV on the main address, for the diagnostic
@@ -302,7 +316,7 @@ class CastRelay {
   /// Sends the headers set on [res], then copies [from] to the TV at the
   /// pace the TV reads it. The provider is let go as soon as the TV hangs up
   /// (zapping, stop): the raw socket tells it, the HTTP response does not.
-  Future<void> _pipe(Stream<List<int>> from, HttpResponse res) async {
+  Future<void> _pipe(Stream<List<int>> from, HttpResponse res, {int? cuts}) async {
     final sub = from.listen(null)..pause();
     res.headers
       ..chunkedTransferEncoding = false
@@ -326,6 +340,9 @@ class CastRelay {
       end();
     }
 
+    // Cut while the provider was answering.
+    if (cuts != null && cuts != _cuts) hangUp();
+    _running.add(hangUp);
     socket.listen((_) {}, onDone: hangUp, onError: (Object _) => hangUp(), cancelOnError: true);
     sub
       ..onData((chunk) {
@@ -339,6 +356,7 @@ class CastRelay {
       ..onDone(end)
       ..resume();
     await finished.future;
+    _running.remove(hangUp);
     if (gone) {
       socket.destroy();
       return;

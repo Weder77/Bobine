@@ -9,6 +9,7 @@ import '../cast/cast_service.dart';
 import '../cast/cast_session.dart';
 import '../cast/cast_subtitles.dart';
 import '../cast/subtitle_file.dart';
+import '../cast/subtitle_text.dart';
 import '../core/theme.dart';
 import '../ui/widgets/common.dart';
 import '../ui/widgets/net_image.dart';
@@ -41,7 +42,9 @@ String? castSubtitleLabel(CastService c) {
   final track = subs.chosen;
   if (track == null) return null;
   final name = 'Sous-titres : ${subs.name(track)}';
-  return subs.readyId == null ? '$name, en préparation…${_percent(subs)}' : name;
+  if (subs.readyId == null) return '$name, en préparation…${_percent(subs)}';
+  // Those of the next minutes show, those of the rest of the film do not yet.
+  return subs.progress == null ? name : '$name (la suite arrive…${_percent(subs)})';
 }
 
 String _percent(CastSubtitles? s) => s?.progress == null ? '' : ' ${(s!.progress! * 100).floor()} %';
@@ -279,6 +282,25 @@ class CastSubtitlesPanel extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
                 child: Text(note, style: const TextStyle(fontSize: 14, height: 1.45, color: DarkColors.textSoft)),
               ),
+            if (tracks.isEmpty && subs?.problem == SubtitleException.network) ...[
+              const Padding(
+                padding: EdgeInsets.fromLTRB(10, 0, 10, 14),
+                child: Text(
+                  'Réessayer relance le film là où il en est.',
+                  style: TextStyle(fontSize: 12.5, height: 1.45, color: DarkColors.faint),
+                ),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 10),
+                  child: OutlinedButton(
+                    onPressed: cast.loading ? null : cast.reopenSubtitles,
+                    child: const Text('Réessayer'),
+                  ),
+                ),
+              ),
+            ],
             if (tracks.any((t) => t.kind == SubtitleKind.image))
               const Padding(
                 padding: EdgeInsets.fromLTRB(10, 8, 10, 0),

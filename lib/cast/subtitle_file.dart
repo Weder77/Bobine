@@ -50,6 +50,9 @@ abstract class SubtitleFile {
   static const maxTracks = 128;
   static const maxLines = 20000;
   static const maxLineBytes = 256 * 1024;
+
+  /// Of all the lines of a track together: a film has some 100 KB.
+  static const maxTextLength = 4 * 1024 * 1024;
   static const maxIndexBytes = 16 * 1024 * 1024;
 
   List<SubtitleTrackInfo> get tracks;
@@ -111,6 +114,7 @@ abstract class SubtitleFile {
       part++;
     }
     final cues = <SubtitleCue>[];
+    var length = 0;
     for (var n = 0; n < all.length; n++) {
       if (!wanted()) return null;
       final i = (first + n) % all.length;
@@ -121,7 +125,11 @@ abstract class SubtitleFile {
         cue = await _line(track, all[i], _end(all, i));
         known[i] = cue;
       }
-      if (cue != null) cues.add(cue);
+      if (cue != null) {
+        cues.add(cue);
+        length += cue.text.length;
+        if (length > maxTextLength) throw const SubtitleException(SubtitleException.broken);
+      }
       onProgress?.call(n + 1, all.length);
       if (n + 1 == part && part < all.length && cues.isNotEmpty) onFirstPart?.call(List.of(cues));
     }

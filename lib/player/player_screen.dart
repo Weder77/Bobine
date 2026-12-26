@@ -337,7 +337,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _refreshSelectedTracks();
   }
 
+  /// The user turned the subtitles off, here.
+  bool _subtitlesOff = false;
+
   Future<void> _selectSubtitle(SubtitleTrack t) async {
+    _subtitlesOff = t.id == 'no';
     await _ps.player.setSubtitleTrack(t);
     await _refreshSelectedTracks();
   }
@@ -391,7 +395,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (!_casting && !_isLive) {
       await _refreshSelectedTracks();
       if (!mounted) return;
-      subtitle = subtitleChoiceOf(_ps.player.state.tracks.subtitle, _sid);
+      subtitle = subtitleChoiceOf(_ps.player.state.tracks.subtitle, _sid, turnedOff: _subtitlesOff);
     }
     Duration? from;
     if (!_isLive) {

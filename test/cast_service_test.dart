@@ -168,6 +168,28 @@ class FakeReader implements RangeReader {
   }
 }
 
+/// Fails as long as [failing] says so.
+class FlakyReader extends FakeReader {
+  FlakyReader(super.name, this.failing);
+  final bool Function() failing;
+  @override
+  Future<Uint8List> read(int offset, int length) async {
+    if (failing()) throw const SubtitleException(SubtitleException.network);
+    return super.read(offset, length);
+  }
+}
+
+/// A TV that takes its time to open a film, without telling which it is.
+class _Opening extends FakeTextSession {
+  _Opening(super.device, this.open);
+  final Future<void> Function(String url) open;
+  int loads = 0;
+  @override
+  Future<void> load(CastMedia media, {Duration? start}) async {
+    if (++loads == 1) await open(media.url);
+  }
+}
+
 const _tv = CastDevice(id: 'tv', name: 'Salon', protocol: CastProtocol.chromecast, host: '127.0.0.1', port: 8009);
 const _dlna = CastDevice(id: 'lg', name: 'Chambre', protocol: CastProtocol.dlna, host: '127.0.0.1', port: 1400);
 
@@ -1039,6 +1061,157 @@ void main() {
       expect(cast.waitingForSubtitles, isFalse);
       expect(cast.subtitles, isNull);
       expect(reader().closed, isTrue);
+    });
+
+    test('while the film waits, what the TV says is about the one before', () async {
+      spare = false;
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      session.push(
+        RemoteStatus(
+          state: RemoteState.playing,
+          position: const Duration(minutes: 45),
+          duration: const Duration(minutes: 90),
+        ),
+      );
+      await settle();
+      allowed = 6;
+      const next = 'http://host:8080/movie/u/p/10.mkv';
+      final loading = cast.load(_movie(url: next), start: const Duration(minutes: 2));
+      await settle();
+      expect(cast.waitingForSubtitles, isTrue);
+      RemoteStatus failed(String why) => RemoteStatus(
+        state: RemoteState.error,
+        position: const Duration(minutes: 45),
+        duration: const Duration(minutes: 90),
+        error: why,
+      );
+      // The player of the TV left, or gave up the film before: opened again.
+      session.push(failed('La diffusion a été arrêtée sur la télé.'));
+      await settle();
+      expect(cast.error, isNull);
+      expect(cast.position, const Duration(minutes: 2));
+      // The buttons of the player have nothing to act on.
+      await cast.togglePlay();
+      await cast.seekTo(const Duration(minutes: 50));
+      expect(cast.playing, isFalse);
+      expect(cast.position, const Duration(minutes: 2));
+      expect(session.actions, isNot(contains('play')));
+      // The connection itself: said, and the place in the new film kept.
+      session.push(failed('Connexion perdue avec la télé.'));
+      await settle();
+      expect(cast.error, contains('Connexion perdue'));
+      expect(cast.position, const Duration(minutes: 2));
+      expect(cast.duration, isNull);
+      reader(next).go();
+      await loading;
+    });
+
+    test('played from here just before the TV starts: its subtitles still show', () async {
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      await cast.play();
+      await playing();
+      expect(session.shown, [frWhole]);
+    });
+
+    test('a single connection: a paused film stays paused in the other language', () async {
+      spare = false;
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      expect(session.loaded.single.$1.paused, isFalse);
+      await playing();
+      session.push(RemoteStatus(state: RemoteState.paused, position: const Duration(minutes: 3)));
+      await settle();
+      await cast.selectSubtitle(en);
+      expect(session.loaded.last.$1.paused, isTrue);
+      expect(session.loaded.last.$2, const Duration(minutes: 3));
+    });
+
+    test('nothing was shown here: nothing for this film, the usual choice for the next', () async {
+      languages = 'fr';
+      await cast.start(_tv, _movie(), subtitle: const SubtitleOff(asked: false));
+      expect(cast.subtitles!.chosen, isNull);
+      await cast.retry();
+      expect(cast.subtitles!.chosen, isNull);
+      await cast.load(_movie(url: 'http://host:8080/movie/u/p/10.mkv'));
+      expect(cast.subtitles!.chosen, fr);
+    });
+
+    test('tracks that could not be read are read again, the film at the same place', () async {
+      var fail = true;
+      cast = CastService(
+        sessionFactory: (d) => session = FakeTextSession(d),
+        readerFor: (_) => FlakyReader(fixture, () => fail),
+      );
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      expect(cast.subtitles!.problem, SubtitleException.network);
+      expect(session.loaded.single.$1.textTracks, isEmpty);
+      session.push(RemoteStatus(state: RemoteState.playing, position: const Duration(minutes: 3)));
+      await settle();
+      fail = false;
+      await cast.reopenSubtitles();
+      expect(cast.subtitles!.problem, isNull);
+      expect(cast.subtitles!.notice, isNull);
+      expect(session.loaded.last.$1.textTracks, hasLength(4));
+      expect(session.loaded.last.$2!.inMinutes, 3);
+      await playing();
+      expect(session.shown, [frWhole]);
+    });
+
+    test('a single connection: a film the TV is still opening lets go of the provider', () async {
+      final film = File('test/fixtures/subs_mkvmerge.mkv').readAsBytesSync();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final open = <int>[];
+      server.listen((req) async {
+        final res = req.response;
+        final m = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(req.headers.value('range') ?? '');
+        try {
+          if (m == null) {
+            // The film itself, for the TV: it never ends.
+            res.bufferOutput = false;
+            await res.addStream(Stream.periodic(const Duration(milliseconds: 5), (_) => List.filled(1000, 0)));
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 15));
+          open.add(server.connectionsInfo().total);
+          final from = int.parse(m[1]!), to = min(int.parse(m[2]!), film.length - 1);
+          res
+            ..statusCode = 206
+            ..headers.set('content-range', 'bytes $from-$to/${film.length}')
+            ..contentLength = to - from + 1
+            ..add(film.sublist(from, to + 1));
+          await res.close();
+        } catch (_) {}
+      });
+      final tv = HttpClient();
+      addTearDown(() => tv.close(force: true));
+      var received = 0;
+      final never = Completer<void>();
+      late _Opening opening;
+      cast = CastService(
+        sessionFactory: (d) => opening = _Opening(d, (url) async {
+          final res = await (await tv.getUrl(Uri.parse(url))).close();
+          res.listen((b) => received += b.length, onError: (Object _) {});
+          await never.future;
+        }),
+        spareConnection: (_) => false,
+      );
+      String url(int n) => 'http://127.0.0.1:${server.port}/movie/u/p/$n.mkv';
+      unawaited(cast.start(_tv, _movie(url: url(1)), subtitle: const SubtitlePick(fr)));
+      for (var i = 0; i < 100 && received == 0; i++) {
+        await settle();
+      }
+      expect(received, greaterThan(0));
+      open.clear();
+      // Zapped while the TV opens the first: it has no session to stop yet.
+      unawaited(cast.load(_movie(url: url(2))));
+      for (var i = 0; i < 100 && opening.loads < 2; i++) {
+        await settle();
+      }
+      expect(opening.loads, 2);
+      expect(open.length, greaterThan(5));
+      expect(open.skip(2), everyElement(1));
+      never.complete();
     });
 
     test('a real provider with a single connection: Bobine has let go of it when the TV starts', () async {
