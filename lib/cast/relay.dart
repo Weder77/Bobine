@@ -62,10 +62,7 @@ class CastRelay {
   /// [contentType] is the type announced to the TV; the main address is
   /// served with it.
   Future<String> publish(String target, {required InternetAddress host, String? userAgent, String? contentType}) async {
-    final server = _servers[host.address] ??= await _start(host);
-    _server = server;
-    final token = List.generate(16, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
-    final origin = 'http://${host.address}:${server.port}';
+    final (token, origin) = await _place(host);
     final file = isLocalMedia(target);
     _routes[token] = _Route(
       target: target,
@@ -75,6 +72,22 @@ class CastRelay {
       contentType: contentType,
     );
     return '$origin/c/$token/m/${linkName(target)}';
+  }
+
+  /// Address of subtitles for the device: [text] gives the WebVTT file when
+  /// the device asks for it, null when there is none (yet).
+  Future<String> publishText(Future<String?> Function() text, {required InternetAddress host}) async {
+    final (token, origin) = await _place(host);
+    _routes[token] = _Route(target: '', file: false, origin: origin, userAgent: '', text: text);
+    return '$origin/c/$token/t/sous-titres.vtt';
+  }
+
+  /// A new secret address on [host].
+  Future<(String, String)> _place(InternetAddress host) async {
+    final server = _servers[host.address] ??= await _start(host);
+    _server = server;
+    final token = List.generate(16, (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    return (token, 'http://${host.address}:${server.port}');
   }
 
   /// Forgets every published address (requests already running finish).
@@ -119,13 +132,14 @@ class CastRelay {
 
   Future<void> _handle(HttpRequest req) async {
     final res = req.response;
-    _cors(res.headers);
+    _cors(res.headers, req.headers.value('origin'));
     if (req.method == 'OPTIONS') {
       res.statusCode = HttpStatus.noContent;
       return res.close();
     }
     final seg = req.uri.pathSegments;
     final route = seg.length >= 3 && seg[0] == 'c' ? _routes[seg[1]] : null;
+    if (route?.text != null && (req.method == 'GET' || req.method == 'HEAD')) return _serveText(req, route!);
     String? target;
     if (route != null && seg[2] == 'm') {
       target = route.target;
@@ -145,6 +159,23 @@ class CastRelay {
       return res.close();
     }
     return _proxy(req, route, uri, token: seg[1], main: seg[2] == 'm');
+  }
+
+  Future<void> _serveText(HttpRequest req, _Route route) async {
+    final res = req.response;
+    final text = await route.text!();
+    castLog('Relais : télé ${req.method} sous-titres → ${text == null ? 404 : 200}');
+    if (text == null) {
+      res.statusCode = HttpStatus.notFound;
+      return res.close();
+    }
+    final body = utf8.encode(text);
+    res.headers
+      ..set(HttpHeaders.contentTypeHeader, 'text/vtt; charset=utf-8')
+      ..set(HttpHeaders.cacheControlHeader, 'no-cache');
+    res.contentLength = body.length;
+    if (req.method != 'HEAD') res.add(body);
+    return res.close();
   }
 
   Future<HttpClientResponse> _open(Uri uri, _Route route, String method, String? range) async {
@@ -361,11 +392,14 @@ class CastRelay {
     return const Utf8Decoder(allowMalformed: true).convert(b.takeBytes());
   }
 
-  static void _cors(HttpHeaders h) {
+  /// The player of a Chromecast is a web page: with subtitles, Google wants
+  /// its [origin] named rather than "*".
+  static void _cors(HttpHeaders h, String? origin) {
     h
-      ..set('Access-Control-Allow-Origin', '*')
+      ..set('Access-Control-Allow-Origin', origin ?? '*')
+      ..set('Vary', 'Origin')
       ..set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS')
-      ..set('Access-Control-Allow-Headers', '*')
+      ..set('Access-Control-Allow-Headers', 'Content-Type, Accept-Encoding, Range, *')
       ..set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
   }
 
@@ -393,12 +427,22 @@ class RelayRequest {
 }
 
 class _Route {
-  _Route({required this.target, required this.file, required this.origin, required this.userAgent, this.contentType});
+  _Route({
+    required this.target,
+    required this.file,
+    required this.origin,
+    required this.userAgent,
+    this.contentType,
+    this.text,
+  });
   final String target;
   final bool file;
   final String origin;
   final String userAgent;
   final String? contentType;
+
+  /// Subtitles made by Bobine, instead of a [target].
+  final Future<String?> Function()? text;
 
   /// Addresses of the playlists rewritten for this route, by id.
   final links = <String, String>{};

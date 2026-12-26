@@ -216,6 +216,29 @@ void main() {
       expect(seenAgents.last, 'libmpv');
     });
 
+    test('subtitles: made when the TV asks, for its own origin, and gone with the film', () async {
+      var ready = false;
+      final url = await relay.publishText(
+        () async => ready ? 'WEBVTT\n\n00:01.000 --> 00:02.000\nÉté\n' : null,
+        host: InternetAddress.loopbackIPv4,
+      );
+      expect(url, matches(RegExp(r'^http://127\.0\.0\.1:\d+/c/[0-9a-f]{32}/t/sous-titres\.vtt$')));
+      expect((await _get(url)).$1, 404);
+      ready = true;
+      const origin = {'origin': 'https://www.gstatic.com'};
+      final (code, headers, body) = await _get(url, headers: origin);
+      expect(code, 200);
+      expect(headers['content-type'], 'text/vtt; charset=utf-8');
+      // Google asks for the origin itself, not "*", as soon as there are subtitles.
+      expect(headers['access-control-allow-origin'], 'https://www.gstatic.com');
+      expect(utf8.decode(body), contains('Été'));
+      // The film is served to that origin too.
+      final film = await relay.publish(up('/movie.mp4'), host: InternetAddress.loopbackIPv4);
+      expect((await _get(film, headers: origin)).$2['access-control-allow-origin'], 'https://www.gstatic.com');
+      relay.clear();
+      expect((await _get(url)).$1, 404);
+    });
+
     test('HLS: redirect followed, every address rewritten and served', () async {
       final link = await relay.publish(up('/go.m3u8'), host: InternetAddress.loopbackIPv4, userAgent: 'VLC/3.0');
       final (status, headers, body) = await _get(link);

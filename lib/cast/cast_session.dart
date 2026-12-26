@@ -58,6 +58,9 @@ class CastMedia {
     required this.title,
     this.subtitle,
     this.image,
+    this.textTracks = const [],
+    this.activeText,
+    this.textScale = 1,
   });
 
   final String url;
@@ -66,13 +69,34 @@ class CastMedia {
   final String title;
   final String? subtitle;
   final String? image;
+
+  /// Subtitles the TV may show, only known to it from the start.
+  final List<CastTextTrack> textTracks;
+
+  /// [CastTextTrack.id] of the one shown at once.
+  final int? activeText;
+
+  /// Size of the subtitles, 1 being the usual one.
+  final double textScale;
+}
+
+/// Subtitles sent beside the film (WebVTT).
+class CastTextTrack {
+  const CastTextTrack({required this.id, required this.url, required this.name, required this.language});
+  final int id;
+  final String url;
+  final String name;
+
+  /// Two-letter code, or "und".
+  final String language;
 }
 
 class CastException implements Exception {
   CastException(this.message, {this.code, this.detail});
   final String message;
 
-  /// UPnP error code and description, when the TV gave them.
+  /// UPnP error code and description, when the TV gave them; the answer of a
+  /// Chromecast that refuses a film ("LOAD_FAILED").
   final int? code;
   final String? detail;
   @override
@@ -109,4 +133,10 @@ abstract class CastSession {
 
   /// Ends the connection (the device goes back to its home screen).
   Future<void> close();
+}
+
+/// A device that shows subtitles sent beside the film (Chromecast).
+abstract class CastTextSession {
+  /// Shows the track [id] of the film being played; null for none.
+  Future<void> showText(int? id, {required double scale});
 }

@@ -658,6 +658,61 @@ void main() {
       await fake.close();
     });
 
+    test('text tracks are announced with the film, then switched on and off', () async {
+      final fake = await _FakeChromecast.start();
+      final s = ChromecastSession(
+        const CastDevice(id: 'cc', name: 'Salon', protocol: CastProtocol.chromecast, host: '127.0.0.1', port: 0),
+        connector: (host, port, timeout) => Socket.connect(host, fake.port, timeout: timeout),
+      );
+      await s.connect();
+      CastMedia film({List<CastTextTrack> tracks = const [], int? active}) => CastMedia(
+        url: 'http://192.168.1.10:5000/c/t/m/film.mkv',
+        contentType: 'video/mp4',
+        live: false,
+        title: 'Film',
+        textTracks: tracks,
+        activeText: active,
+        textScale: 1.35,
+      );
+      const fr = CastTextTrack(id: 1, url: 'http://192.168.1.10:5000/c/a/t/fr.vtt', name: 'Français', language: 'fr');
+      const en = CastTextTrack(id: 3, url: 'http://192.168.1.10:5000/c/b/t/en.vtt', name: 'Anglais', language: 'en');
+
+      // A film without subtitles is sent as before.
+      await s.load(film());
+      var load = fake.received.lastWhere((m) => m['type'] == 'LOAD');
+      expect(load.containsKey('activeTrackIds'), isFalse);
+      expect((load['media'] as Map).keys, isNot(anyOf(contains('tracks'), contains('textTrackStyle'))));
+
+      await s.load(film(tracks: [fr, en], active: 3));
+      load = fake.received.lastWhere((m) => m['type'] == 'LOAD');
+      expect(load['activeTrackIds'], [3]);
+      final media = load['media'] as Map;
+      expect((media['tracks'] as List).first, {
+        'trackId': 1,
+        'type': 'TEXT',
+        'subtype': 'SUBTITLES',
+        'trackContentId': fr.url,
+        'trackContentType': 'text/vtt',
+        'name': 'Français',
+        'language': 'fr',
+      });
+      expect((media['textTrackStyle'] as Map)['fontScale'], 1.35);
+
+      await s.showText(1, scale: 0.75);
+      var edit = fake.received.lastWhere((m) => m['type'] == 'EDIT_TRACKS_INFO');
+      expect(edit['activeTrackIds'], [1]);
+      expect(edit['mediaSessionId'], 1);
+      expect((edit['textTrackStyle'] as Map)['fontScale'], 0.75);
+      await s.showText(null, scale: 1);
+      edit = fake.received.lastWhere((m) => m['type'] == 'EDIT_TRACKS_INFO');
+      expect(edit['activeTrackIds'], isEmpty);
+
+      // A track the TV was not told about.
+      await expectLater(s.showText(8, scale: 1), throwsA(isA<CastException>()));
+      await s.close();
+      await fake.close();
+    });
+
     test('a refused stream is an error; the app closed on the TV is noticed', () async {
       final fake = await _FakeChromecast.start(failLoad: true);
       final s = ChromecastSession(
@@ -788,6 +843,7 @@ class _FakeChromecast {
   String playerState = 'BUFFERING';
   double currentTime = 0;
   String? idleReason;
+  List<Object?> _tracks = const [];
 
   int get port => _server.port;
 
@@ -861,6 +917,15 @@ class _FakeChromecast {
         playerState = 'BUFFERING';
         _send(CastNs.media, m.source, _mediaStatus(id), from: 'web-1');
         playerState = 'PLAYING';
+        _tracks = [for (final t in ((json['media'] as Map)['tracks'] as List?) ?? const []) (t as Map)['trackId']];
+      case (CastNs.media, 'EDIT_TRACKS_INFO'):
+        final known = (json['activeTrackIds'] as List).every(_tracks.contains);
+        _send(
+          CastNs.media,
+          m.source,
+          known ? _mediaStatus(id) : {'type': 'INVALID_REQUEST', 'requestId': id, 'reason': 'INVALID_PARAMS'},
+          from: 'web-1',
+        );
       case (CastNs.media, 'PAUSE'):
         playerState = 'PAUSED';
         _send(CastNs.media, m.source, _mediaStatus(id), from: 'web-1');

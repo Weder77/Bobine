@@ -166,7 +166,7 @@ Future<Socket> _tls(String host, int port, Duration timeout) => SecureSocket.con
 );
 
 /// Drives a Google Cast device with the Default Media Receiver.
-class ChromecastSession implements CastSession {
+class ChromecastSession implements CastSession, CastTextSession {
   ChromecastSession(this.device, {this.connectTimeout = const Duration(seconds: 8), CastConnector? connector})
     : _connector = connector ?? _tls;
 
@@ -422,11 +422,27 @@ class ChromecastSession implements CastSession {
       'type': 'LOAD',
       'autoplay': true,
       if (start != null && !media.live && start.inSeconds > 0) 'currentTime': start.inMilliseconds / 1000,
+      if (media.activeText != null) 'activeTrackIds': [media.activeText],
       'media': {
         'contentId': media.url,
         'contentUrl': media.url,
         'contentType': media.contentType,
         'streamType': media.live ? 'LIVE' : 'BUFFERED',
+        if (media.textTracks.isNotEmpty) ...{
+          'tracks': [
+            for (final t in media.textTracks)
+              {
+                'trackId': t.id,
+                'type': 'TEXT',
+                'subtype': 'SUBTITLES',
+                'trackContentId': t.url,
+                'trackContentType': 'text/vtt',
+                'name': t.name,
+                'language': t.language,
+              },
+          ],
+          'textTrackStyle': _textStyle(media.textScale),
+        },
         'metadata': {
           'metadataType': 0,
           'title': media.title,
@@ -442,15 +458,36 @@ class ChromecastSession implements CastSession {
       case 'LOAD_FAILED' || 'LOAD_CANCELLED' || 'INVALID_REQUEST' || 'ERROR':
         final reason = reply['detailedErrorCode'] ?? reply['reason'];
         _emit(_status.copyWith(state: RemoteState.error, error: "La télé n'a pas pu lire ce flux."));
-        throw CastException("La télé n'a pas pu lire ce flux${reason == null ? '' : ' ($reason)'}.");
+        throw CastException(
+          "La télé n'a pas pu lire ce flux${reason == null ? '' : ' ($reason)'}.",
+          detail: '${reply['type']}',
+        );
     }
   }
 
-  Future<void> _media(String type, [Map<String, Object?> extra = const {}]) async {
+  /// White letters with a black outline, as in the player of this computer.
+  static Map<String, Object?> _textStyle(double scale) => {
+    'fontScale': scale,
+    'foregroundColor': '#FFFFFFFF',
+    'backgroundColor': '#00000000',
+    'edgeType': 'OUTLINE',
+    'edgeColor': '#000000FF',
+  };
+
+  @override
+  Future<void> showText(int? id, {required double scale}) async {
+    final reply = await _media('EDIT_TRACKS_INFO', {
+      'activeTrackIds': [?id],
+      'textTrackStyle': _textStyle(scale),
+    });
+    if (reply['type'] != 'MEDIA_STATUS') throw CastException('La télé a refusé les sous-titres.');
+  }
+
+  Future<Map<String, Object?>> _media(String type, [Map<String, Object?> extra = const {}]) async {
     final session = _mediaSession;
     final transport = _transport;
     if (session == null || transport == null) throw CastException('Rien en cours sur la télé.');
-    await _request(transport, CastNs.media, {'type': type, 'mediaSessionId': session, ...extra});
+    return _request(transport, CastNs.media, {'type': type, 'mediaSessionId': session, ...extra});
   }
 
   @override
