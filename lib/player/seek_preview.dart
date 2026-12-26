@@ -23,9 +23,13 @@ bool isLocalMedia(String url) =>
 /// 'never' turns the picture off. A file on disk costs nothing.
 bool seekPreviewAllowed({required String mode, required bool local, int? maxConnections, int inUse = 1}) {
   if (mode == 'never' || !Device.seekPreview) return false;
-  if (local || mode == 'always') return true;
-  return maxConnections == null || maxConnections <= 0 || maxConnections > inUse;
+  return mode == 'always' || spareConnection(local: local, maxConnections: maxConnections, inUse: inUse);
 }
+
+/// Whether the provider lets one more stream be opened when [inUse] are: its
+/// limit, when it tells one. A file of this computer has none.
+bool spareConnection({required bool local, int? maxConnections, int inUse = 1}) =>
+    local || maxConnections == null || maxConnections <= 0 || maxConnections > inUse;
 
 /// Moves of the pointer smaller than this show the same picture: the preview
 /// jumps from key frame to key frame, a few seconds apart.

@@ -12,6 +12,8 @@ class SubtitleException implements Exception {
   static const noRange = 'Le fournisseur ne permet pas de lire les sous-titres à part.';
   static const network = 'Les sous-titres n’ont pas pu être lus chez le fournisseur.';
   static const broken = 'Les sous-titres de ce fichier sont illisibles.';
+  static const cut =
+      'Le fournisseur a coupé : les sous-titres s’arrêteront en route. Choisis-les à nouveau pour réessayer.';
   static const refused = 'La télé a refusé les sous-titres.';
 
   @override

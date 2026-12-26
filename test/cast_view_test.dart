@@ -1,14 +1,21 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:bobine/cast/cast_device.dart';
 import 'package:bobine/cast/cast_service.dart';
 import 'package:bobine/cast/cast_session.dart';
+import 'package:bobine/cast/cast_subtitles.dart';
+import 'package:bobine/cast/range_reader.dart';
+import 'package:bobine/core/language.dart';
 import 'package:bobine/data/models.dart';
 import 'package:bobine/player/cast_view.dart';
 import 'package:bobine/player/player_service.dart';
+import 'package:bobine/player/player_widgets.dart';
+import 'package:bobine/player/seek_preview.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_kit/media_kit.dart' show SubtitleTrack;
 
 /// A TV that refuses whatever it is sent.
 class RefusingTv implements CastSession {
@@ -48,6 +55,76 @@ class RefusingTv implements CastSession {
   Future<void> close() async {}
 }
 
+/// A Chromecast that plays whatever it is sent.
+class PlayingTv implements CastSession, CastTextSession {
+  PlayingTv(this.device);
+  @override
+  final CastDevice device;
+  final _updates = StreamController<RemoteStatus>.broadcast();
+  final shown = <int?>[];
+  int loads = 0;
+  RemoteStatus _status = RemoteStatus();
+
+  @override
+  InternetAddress? get localAddress => InternetAddress.loopbackIPv4;
+  @override
+  Stream<RemoteStatus> get updates => _updates.stream;
+  @override
+  Future<void> connect() async {}
+  @override
+  List<String> contentTypesFor(String url, {required bool live}) => ['video/mp4'];
+  @override
+  Future<void> load(CastMedia media, {Duration? start}) async {
+    loads++;
+    _updates.add(_status = RemoteStatus(state: RemoteState.playing));
+  }
+
+  @override
+  Future<void> showText(int? id, {required double scale}) async => shown.add(id);
+  @override
+  Future<void> play() async {}
+  @override
+  Future<void> pause() async {}
+  @override
+  Future<void> seek(Duration position) async {}
+  @override
+  Future<void> setVolume(double level) async {}
+  @override
+  Future<void> stop() async {}
+  @override
+  Future<RemoteStatus> poll() async => _status;
+  @override
+  Future<void> close() async {}
+}
+
+/// A file read only when told.
+class HeldReader implements RangeReader {
+  HeldReader(String path, this.free) : _file = FileRangeReader(path);
+  final FileRangeReader _file;
+  final gate = Completer<void>();
+
+  /// Reads allowed before [gate] opens.
+  int free;
+
+  @override
+  Future<Uint8List> read(int offset, int length) async {
+    if (free-- <= 0) await gate.future;
+    return _file.read(offset, length);
+  }
+
+  @override
+  void release() {}
+  @override
+  void close() => _file.close();
+}
+
+const _chromecast = CastDevice(
+  id: 'cc',
+  name: 'Salon',
+  protocol: CastProtocol.chromecast,
+  host: '127.0.0.1',
+  port: 8009,
+);
 const _tv = CastDevice(id: 'lg', name: 'Chambre', protocol: CastProtocol.dlna, host: '127.0.0.1', port: 1400);
 
 PlayItem _film(String url) =>
@@ -109,5 +186,131 @@ void main() {
 
     await tester.runAsync(cast.stop);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  group('subtitles', () {
+    // Lets the TV answer and, with [cast], the reading of the file end: a read
+    // asked by a tap goes on only from one frame to the next.
+    Future<void> settle(WidgetTester tester, [CastService? cast]) async {
+      for (var i = 0; i < 200; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await tester.pump();
+        if (i > 10 && cast?.subtitles?.progress == null) return tester.pump();
+      }
+      fail('the reading never ended');
+    }
+
+    testWidgets('the panel chooses the language on the TV; pictures cannot be chosen', (tester) async {
+      late PlayingTv tv;
+      final cast = CastService(
+        sessionFactory: (d) => tv = PlayingTv(d),
+        readerFor: (_) => FileRangeReader('test/fixtures/subs_mkvmerge.mkv'),
+      );
+      var closed = false;
+      double? scale;
+      await tester.runAsync(
+        () => cast.start(_chromecast, _film('http://h/movie/u/p/9.mkv'), subtitle: const SubtitlePick(1)),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: Stack(
+              children: [
+                CastRemoteView(cast: cast, image: null, onRetry: ({bool? viaRelay}) {}, onStop: () {}),
+                CastSubtitlesPanel(cast: cast, scale: 1, onScale: (v) => scale = v, onClose: () => closed = true),
+              ],
+            ),
+          ),
+        ),
+      );
+      await settle(tester, cast);
+      expect(find.text('Sous-titres : Français'), findsOneWidget);
+      expect(tv.shown, [CastSubtitles.wholeId(1)]);
+
+      await tester.tap(find.text('Anglais').last);
+      await settle(tester, cast);
+      expect(find.text('Sous-titres : Anglais'), findsOneWidget);
+      expect(tv.shown.last, CastSubtitles.wholeId(2));
+
+      // The first "Anglais" is a track of pictures.
+      expect(find.text('Images'), findsOneWidget);
+      expect(find.text('Les sous-titres en images ne s’affichent pas sur Chromecast.'), findsOneWidget);
+      await tester.tap(find.text('Anglais').first);
+      await settle(tester, cast);
+      expect(cast.subtitles!.chosen, 2);
+
+      await tester.tap(find.text('Désactivés'));
+      await settle(tester, cast);
+      expect(tv.shown.last, isNull);
+      expect(find.textContaining('Sous-titres :'), findsNothing);
+      await tester.tap(find.text('Grande'));
+      expect(scale, 1.35);
+      expect(closed, isFalse);
+      expect(tv.loads, 1);
+      await tester.runAsync(cast.stop);
+    });
+
+    testWidgets('a single connection: the wait is shown, and can be skipped', (tester) async {
+      late PlayingTv tv;
+      final cast = CastService(
+        sessionFactory: (d) => tv = PlayingTv(d),
+        spareConnection: (_) => false,
+        readerFor: (_) => HeldReader('test/fixtures/subs_mkvmerge.mkv', 6),
+      );
+      late Future<void> started;
+      await tester.runAsync(() async {
+        started = cast.start(_chromecast, _film('http://h/movie/u/p/9.mkv'), subtitle: const SubtitlePick(1));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: CastRemoteView(cast: cast, image: null, onRetry: ({bool? viaRelay}) {}, onStop: () {}),
+          ),
+        ),
+      );
+      expect(find.textContaining(RegExp(r'^Préparation des sous-titres… \d+ %$')), findsOneWidget);
+      expect(tv.loads, 0);
+      await tester.tap(find.text('Lancer sans sous-titres'));
+      await tester.runAsync(() => started);
+      await settle(tester);
+      expect(tv.loads, 1);
+      expect(find.text('Lancer sans sous-titres'), findsNothing);
+      expect(find.text('Lecture sur la télé'), findsOneWidget);
+      await tester.runAsync(cast.stop);
+    });
+
+    test('what is shown here goes along to the TV', () {
+      const tracks = [
+        SubtitleTrack('auto', null, null),
+        SubtitleTrack('no', null, null),
+        SubtitleTrack('1', null, 'fre'),
+        SubtitleTrack('2', 'SDH', 'eng'),
+      ];
+      expect(
+        subtitleChoiceOf(tracks, '2'),
+        isA<SubtitlePick>().having((p) => p.index, 'index', 1).having((p) => p.language, 'language', 'eng'),
+      );
+      expect(subtitleChoiceOf(tracks, 'no'), isA<SubtitleOff>());
+      expect(subtitleChoiceOf(tracks, ''), isA<SubtitleOff>());
+      expect(subtitleChoiceOf(tracks.sublist(0, 2), ''), isA<SubtitleAuto>());
+    });
+
+    test('languages: one code for the TV, one name for the user', () {
+      expect(['fre', 'fra', 'fr', 'fr-CA', 'FR'].map(languageTag).toSet(), {'fr'});
+      expect(languageTag('swe'), 'swe');
+      expect(['und', '', null].map(languageTag), everyElement(isNull));
+      expect(languageName('fr-CA'), 'Français');
+      expect(trackTitle(language: 'eng', title: 'SDH', otherwise: 'x'), 'Anglais (SDH)');
+      expect(trackTitle(language: '', title: null, otherwise: 'Sous-titres 1'), 'Sous-titres 1');
+    });
+
+    test('a second connection: only when the account has one left', () {
+      expect(spareConnection(local: false, maxConnections: 1), isFalse);
+      expect(spareConnection(local: false, maxConnections: 2), isTrue);
+      expect(spareConnection(local: false, maxConnections: 2, inUse: 2), isFalse);
+      expect(spareConnection(local: false), isTrue);
+      expect(spareConnection(local: true, maxConnections: 1), isTrue);
+    });
   });
 }

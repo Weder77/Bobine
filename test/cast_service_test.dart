@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:bobine/cast/cast_device.dart';
 import 'package:bobine/cast/cast_keep_awake.dart';
 import 'package:bobine/cast/cast_media.dart';
 import 'package:bobine/cast/cast_service.dart';
 import 'package:bobine/cast/cast_session.dart';
+import 'package:bobine/cast/cast_subtitles.dart';
+import 'package:bobine/cast/range_reader.dart';
 import 'package:bobine/cast/relay.dart';
+import 'package:bobine/cast/subtitle_text.dart';
 import 'package:bobine/data/models.dart';
 import 'package:bobine/player/player_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -82,6 +87,84 @@ class FakeSession implements CastSession {
   Future<void> close() async {
     closed = true;
     actions.add('close');
+  }
+}
+
+/// A Chromecast: it also shows subtitles.
+class FakeTextSession extends FakeSession implements CastTextSession {
+  FakeTextSession(super.device);
+  final shown = <int?>[];
+  final scales = <double>[];
+  bool refuseText = false;
+
+  /// Refuses films sent with subtitles.
+  bool refuseTracks = false;
+  Future<void> Function()? onLoad;
+
+  @override
+  Future<void> load(CastMedia media, {Duration? start}) async {
+    await onLoad?.call();
+    actions.add('load');
+    if (refuseTracks && media.textTracks.isNotEmpty) {
+      loaded.add((media, start));
+      throw CastException("La télé n'a pas pu lire ce flux.", detail: 'LOAD_FAILED');
+    }
+    await super.load(media, start: start);
+  }
+
+  @override
+  Future<void> showText(int? id, {required double scale}) async {
+    if (refuseText) throw CastException('non');
+    shown.add(id);
+    scales.add(scale);
+  }
+}
+
+/// A film of `test/fixtures`, whose reading can be held or made to fail.
+class FakeReader implements RangeReader {
+  FakeReader(String name) : bytes = File('test/fixtures/$name').readAsBytesSync();
+  final Uint8List bytes;
+  int reads = 0;
+  bool closed = false;
+
+  /// Reads allowed before the others wait (null: all).
+  int? allowed;
+  String? failure;
+  final _waiting = <Completer<void>>[];
+
+  void go() {
+    allowed = null;
+    for (final w in _waiting) {
+      if (!w.isCompleted) w.complete();
+    }
+  }
+
+  @override
+  Future<Uint8List> read(int offset, int length) async {
+    if (closed) throw const SubtitleException(SubtitleException.network);
+    if (allowed != null && reads >= allowed!) {
+      final w = Completer<void>();
+      _waiting.add(w);
+      await w.future;
+    }
+    if (failure != null) throw SubtitleException(failure!);
+    reads++;
+    if (offset >= bytes.length) return Uint8List(0);
+    return Uint8List.sublistView(bytes, offset, min(bytes.length, offset + length));
+  }
+
+  @override
+  void release() {
+    for (final w in _waiting) {
+      if (!w.isCompleted) w.completeError(const SubtitleException(SubtitleException.network));
+    }
+    _waiting.clear();
+  }
+
+  @override
+  void close() {
+    closed = true;
+    release();
   }
 }
 
@@ -693,6 +776,345 @@ void main() {
       expect(identical(first, session), isTrue);
       expect(session.loaded, hasLength(2));
       expect(cast.item.value!.extId, '9');
+    });
+  });
+
+  group('subtitles on the TV', () {
+    late FakeTextSession session;
+    late CastService cast;
+    late Map<String, FakeReader> readers;
+    late bool spare;
+    late String languages;
+    var fixture = 'subs_mkvmerge.mkv';
+    int? allowed;
+
+    // Tracks of subs_mkvmerge.mkv: 0 pictures, 1 French, 2 English.
+    const fr = 1, en = 2;
+    final frWhole = CastSubtitles.wholeId(fr), enWhole = CastSubtitles.wholeId(en);
+
+    setUp(() {
+      readers = {};
+      spare = true;
+      languages = '';
+      fixture = 'subs_mkvmerge.mkv';
+      allowed = null;
+      cast = CastService(
+        sessionFactory: (d) => session = FakeTextSession(d),
+        spareConnection: (_) => spare,
+        subtitleLanguages: () => languages,
+        subtitleScale: () => 1.35,
+        readerFor: (it) => readers[it.url] = FakeReader(fixture)..allowed = allowed,
+      );
+      addTearDown(cast.stop);
+    });
+
+    FakeReader reader([String url = 'http://host:8080/movie/u/p/9.mkv']) => readers[url]!;
+    Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 40));
+    Future<void> playing() async {
+      session.push(RemoteStatus(state: RemoteState.playing, position: const Duration(seconds: 5)));
+      await settle();
+    }
+
+    test('the film starts at once; its subtitles follow when they are read', () async {
+      allowed = 4; // the header, the index, a few lines
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr, language: 'fr'));
+      final media = session.loaded.single.$1;
+      expect(media.activeText, isNull);
+      expect(media.textScale, 1.35);
+      // Text tracks only, each for the next minutes and for the whole film.
+      expect(media.textTracks.map((t) => (t.id, t.name, t.language)), [
+        (3, 'Français', 'fr'),
+        (4, 'Français', 'fr'),
+        (5, 'Anglais', 'en'),
+        (6, 'Anglais', 'en'),
+      ]);
+      await playing();
+      expect(session.shown, isEmpty);
+      expect(cast.subtitles!.progress, inExclusiveRange(0, 1));
+      expect((await _get(media.textTracks[1].url)).$1, 404);
+
+      reader().go();
+      await settle();
+      expect(session.shown, [frWhole]);
+      expect(session.scales, [1.35]);
+      expect(cast.subtitles!.progress, isNull);
+      final (code, _, body) = await _get(media.textTracks[1].url);
+      expect(code, 200);
+      expect(utf8.decode(body), allOf(startsWith('WEBVTT'), contains('Dernière réplique')));
+      expect(session.loaded, hasLength(1));
+    });
+
+    test('read before the TV plays: shown when it does, not before', () async {
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      expect(session.shown, isEmpty);
+      await playing();
+      expect(session.shown, [frWhole]);
+    });
+
+    test('a single connection: read first, then the film starts with them', () async {
+      spare = false;
+      allowed = 6;
+      final started = cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      expect(session.loaded, isEmpty);
+      expect(cast.waitingForSubtitles, isTrue);
+      expect(cast.loading, isTrue);
+      reader().go();
+      await started;
+      expect(cast.waitingForSubtitles, isFalse);
+      expect(session.loaded.single.$1.activeText, frWhole);
+      await playing();
+      expect(session.shown, isEmpty);
+    });
+
+    test('a single connection: the film can start without waiting', () async {
+      spare = false;
+      allowed = 6;
+      final started = cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      cast.skipSubtitles();
+      await started;
+      expect(session.loaded.single.$1.activeText, isNull);
+      expect(cast.subtitles!.chosen, isNull);
+      final reads = reader().reads;
+      await playing();
+      expect(reader().reads, reads);
+      expect(session.shown, isEmpty);
+    });
+
+    test('a single connection: another language takes the film back where it was', () async {
+      spare = false;
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      session.push(RemoteStatus(state: RemoteState.paused, position: const Duration(minutes: 3)));
+      await settle();
+      await cast.selectSubtitle(en);
+      expect(session.actions, ['connect', 'load', 'stop', 'load']);
+      final (media, start) = session.loaded.last;
+      expect(start, const Duration(minutes: 3));
+      expect(media.activeText, enWhole);
+      // Read once: the first language comes back without a cut.
+      session.push(RemoteStatus(state: RemoteState.playing, position: const Duration(minutes: 3)));
+      await cast.selectSubtitle(fr);
+      expect(session.loaded, hasLength(2));
+      expect(session.shown.last, frWhole);
+    });
+
+    test('off, on again and another language, without sending the film again', () async {
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await playing();
+      final reads = reader().reads;
+      await cast.selectSubtitle(null);
+      await cast.selectSubtitle(fr);
+      expect(reader().reads, reads);
+      await cast.selectSubtitle(en);
+      await settle();
+      expect(session.shown, [frWhole, null, frWhole, null, enWhole]);
+      expect(session.loaded, hasLength(1));
+      cast.subtitleScaleChanged();
+      await settle();
+      expect(session.shown.last, enWhole);
+      expect(session.shown, hasLength(6));
+    });
+
+    test('pictures: said, and the film plays', () async {
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(0));
+      expect(session.loaded.single.$1.activeText, isNull);
+      expect(cast.subtitles!.notice, SubtitleException.image);
+      expect(cast.error, isNull);
+      // Another choice takes the message away.
+      await cast.selectSubtitle(fr);
+      expect(cast.subtitles!.notice, isNull);
+    });
+
+    test('unreadable subtitles: said, and the film plays', () async {
+      fixture = 'subs_noindex.mkv';
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(0));
+      await settle();
+      expect(session.loaded, hasLength(1));
+      expect(cast.subtitles!.notice, SubtitleException.noIndex);
+      expect(cast.error, isNull);
+
+      // A provider that refuses pieces of a film, with a single connection.
+      spare = false;
+      fixture = 'subs_mkvmerge.mkv';
+      final other = _movie(url: 'http://host:8080/movie/u/p/10.mkv');
+      cast = CastService(
+        sessionFactory: (d) => session = FakeTextSession(d),
+        spareConnection: (_) => false,
+        readerFor: (_) => FakeReader(fixture)..failure = SubtitleException.noRange,
+      );
+      await cast.start(_tv, other, subtitle: const SubtitlePick(fr));
+      expect(session.loaded, hasLength(1));
+      expect(session.loaded.single.$1.textTracks, isEmpty);
+      expect(cast.subtitles!.notice, SubtitleException.noRange);
+      expect(cast.error, isNull);
+    });
+
+    test('the TV refuses the film with subtitles: sent again without', () async {
+      cast = CastService(
+        sessionFactory: (d) => session = FakeTextSession(d)..refuseTracks = true,
+        readerFor: (_) => FakeReader(fixture),
+      );
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      expect(session.loaded.map((l) => l.$1.textTracks.length), [4, 0]);
+      expect(cast.error, isNull);
+      expect(cast.subtitles!.notice, SubtitleException.refused);
+    });
+
+    test('the TV refuses to show them: said, the film goes on', () async {
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      session.refuseText = true;
+      await playing();
+      expect(cast.subtitles!.notice, SubtitleException.refused);
+      expect(cast.error, isNull);
+    });
+
+    test('another film, or the end of the cast: the reading stops', () async {
+      allowed = 5;
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await playing();
+      final first = reader();
+      const next = 'http://host:8080/movie/u/p/10.mkv';
+      allowed = null;
+      await cast.load(_movie(url: next));
+      expect(first.closed, isTrue);
+      final reads = first.reads;
+      first.go();
+      await settle();
+      expect(first.reads, reads);
+      // The same language, in the next episode.
+      await playing();
+      expect(cast.subtitles!.url, next);
+      expect(cast.subtitles!.chosen, fr);
+      expect(session.shown, [frWhole]);
+
+      await cast.stop();
+      expect(readers[next]!.closed, isTrue);
+      expect(cast.subtitles, isNull);
+    });
+
+    test('another language while the film waits: it starts once, with that one', () async {
+      spare = false;
+      allowed = 6;
+      final started = cast.start(_tv, _movie(), start: const Duration(minutes: 2), subtitle: const SubtitlePick(fr));
+      await settle();
+      reader().allowed = null;
+      await cast.selectSubtitle(en);
+      await started;
+      await settle();
+      final (media, start) = session.loaded.single;
+      expect(media.activeText, enWhole);
+      expect(start, const Duration(minutes: 2));
+
+      // Turned off instead: the film starts without waiting.
+      await cast.stop();
+      final again = cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      await cast.selectSubtitle(null);
+      await again;
+      expect(session.loaded.single.$1.activeText, isNull);
+    });
+
+    test('an address refused while the film waits: the error, and nothing to skip', () async {
+      spare = false;
+      allowed = 6;
+      final started = cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      await cast.load(_movie(url: 'smb://nas/film.mkv'));
+      await started;
+      expect(cast.error, isNotNull);
+      expect(cast.waitingForSubtitles, isFalse);
+      expect(session.loaded, isEmpty);
+    });
+
+    test('zapping while the film waits for its subtitles: the last one plays', () async {
+      spare = false;
+      allowed = 6;
+      final started = cast.start(_tv, _movie(), subtitle: const SubtitlePick(fr));
+      await settle();
+      await cast.load(_channel());
+      await started;
+      expect(session.loaded.single.$1.url, contains('7.m3u8'));
+      expect(cast.waitingForSubtitles, isFalse);
+      expect(cast.subtitles, isNull);
+      expect(reader().closed, isTrue);
+    });
+
+    test('a real provider with a single connection: Bobine has let go of it when the TV starts', () async {
+      final film = File('test/fixtures/subs_mkvmerge.mkv').readAsBytesSync();
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var requests = 0, most = 0;
+      server.listen((req) async {
+        requests++;
+        most = max(most, server.connectionsInfo().total);
+        final m = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(req.headers.value('range') ?? '')!;
+        final from = int.parse(m[1]!), to = min(int.parse(m[2]!), film.length - 1);
+        req.response
+          ..statusCode = 206
+          ..headers.set('content-range', 'bytes $from-$to/${film.length}')
+          ..contentLength = to - from + 1
+          ..add(film.sublist(from, to + 1));
+        await req.response.close();
+      });
+      final left = <int>[];
+      cast = CastService(
+        sessionFactory: (d) => session = FakeTextSession(d)
+          ..onLoad = () async {
+            await settle();
+            left.add(server.connectionsInfo().total);
+          },
+        spareConnection: (_) => false,
+      );
+      final movie = _movie(url: 'http://127.0.0.1:${server.port}/movie/u/p/9.mkv');
+      await cast.start(_tv, movie, subtitle: const SubtitlePick(fr));
+      expect(session.loaded.single.$1.activeText, frWhole);
+      await playing();
+      await cast.selectSubtitle(en);
+      expect(session.loaded.last.$1.activeText, enWhole);
+      expect(requests, greaterThan(2));
+      expect(most, 1);
+      expect(left, [0, 0]);
+    });
+
+    test('by default: the preferred language, else the default track', () async {
+      languages = 'de, eng';
+      await cast.start(_tv, _movie());
+      expect(cast.subtitles!.chosen, en);
+      await cast.stop();
+      languages = '';
+      fixture = 'subs_ffmpeg.mkv'; // English is marked as default
+      await cast.start(_tv, _movie());
+      expect(cast.subtitles!.chosen, 1);
+      await cast.stop();
+      // Turned off here: off there, and for the next film.
+      await cast.start(_tv, _movie(), subtitle: const SubtitleOff());
+      await cast.load(_movie(url: 'http://host:8080/movie/u/p/11.mkv'));
+      expect(cast.subtitles!.chosen, isNull);
+      expect(cast.subtitles!.tracks, hasLength(2));
+    });
+
+    test('trying again keeps the choice and what is read', () async {
+      spare = false;
+      await cast.start(_tv, _movie(), subtitle: const SubtitlePick(en, language: 'en'));
+      final reads = reader().reads;
+      await cast.retry();
+      expect(reader().reads, reads);
+      expect(session.loaded.single.$1.activeText, enWhole);
+    });
+
+    test('nothing is read for a channel, a DLNA TV or in direct mode', () async {
+      await cast.start(_tv, _channel());
+      expect(cast.subtitles, isNull);
+      cast.setDirect(_tv, true);
+      await cast.start(_tv, _movie());
+      expect(cast.subtitles, isNull);
+      expect(session.loaded.single.$1.textTracks, isEmpty);
+      final dlna = CastService(sessionFactory: FakeSession.new, readerFor: (_) => fail('read'));
+      await dlna.start(_dlna, _movie());
+      expect(dlna.subtitles, isNull);
+      expect(readers, isEmpty);
     });
   });
 }

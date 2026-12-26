@@ -10,6 +10,7 @@ import '../core/device.dart';
 import '../cast/cast_device.dart';
 import '../cast/cast_service.dart';
 import '../cast/cast_session.dart';
+import '../cast/cast_subtitles.dart';
 import '../core/text.dart';
 import '../core/theme.dart';
 import '../core/window.dart';
@@ -341,6 +342,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     await _refreshSelectedTracks();
   }
 
+  void _setSubtitleScale(double v) {
+    _s.settings.update((s) => s.subtitleScale = v);
+    _ps.setProp('sub-scale', '$v');
+    _cast.subtitleScaleChanged();
+    setState(() {});
+  }
+
   // ------------------------------------------------------------ progress
 
   /// Keeps playing in the mini-player ([floating]: in a small window above
@@ -368,13 +376,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _castEnded = _cast.endedCount;
       if (_casting) _onCompleted();
     }
-    setState(() {});
+    setState(() {
+      // A channel took the place of the film: no subtitles to choose.
+      if (_panel == _Panel.audio && _casting && _cast.subtitles == null) _panel = _Panel.none;
+    });
   }
 
   /// Sends what plays to [d]; the local player stops (one connection).
   Future<void> _castTo(CastDevice d) async {
     setState(() => _panel = _Panel.none);
     if (_casting && _cast.device == d) return;
+    // The subtitles shown here go along; those of the TV stay when it changes.
+    SubtitleChoice? subtitle;
+    if (!_casting && !_isLive) {
+      await _refreshSelectedTracks();
+      if (!mounted) return;
+      subtitle = subtitleChoiceOf(_ps.player.state.tracks.subtitle, _sid);
+    }
     Duration? from;
     if (!_isLive) {
       final here = _casting ? _cast.position : _ps.player.state.position;
@@ -392,7 +410,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _showStats = false;
     });
     // The TV first, so that "Reprendre" follows the same item.
-    unawaited(_cast.start(d, _item, start: from));
+    unawaited(_cast.start(d, _item, start: from, subtitle: subtitle));
     await _ps.stop();
     _showControls(sticky: true);
   }
@@ -603,8 +621,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _flash('Audio : ${audioTrackLabel(next, tracks.indexOf(next))}');
   }
 
+  /// While casting, the panel: another language may take a while to come.
+  void _castSubtitles() {
+    if (_cast.subtitles != null) return _setPanel(_Panel.audio);
+    if (_cast.device?.protocol != CastProtocol.chromecast) {
+      return _flash('Les sous-titres se choisissent sur la télé');
+    }
+    _flash(
+      _cast.viaRelay
+          ? 'Pas de sous-titres pour ce flux sur Chromecast'
+          : 'Pas de sous-titres en direct : la vidéo doit passer par cet ordinateur',
+    );
+  }
+
   void _cycleSubtitles() {
-    if (_casting) return _flash('Les sous-titres se choisissent sur la télé');
+    if (_casting) return _castSubtitles();
     final tracks = [
       SubtitleTrack.no(),
       ..._ps.player.state.tracks.subtitle.where((t) => t.id != 'auto' && t.id != 'no'),
@@ -715,9 +746,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (next == _Panel.channels && (!_isLive || _channels.isEmpty)) return;
     if (next == _Panel.guide && !_isLive) return;
     if (next == _Panel.episodes && _episodes.isEmpty) return;
-    if (next == _Panel.audio && _casting) return;
+    if (next == _Panel.audio && _casting && _cast.subtitles == null) return;
     setState(() => _panel = next);
-    if (next == _Panel.audio) _refreshSelectedTracks();
+    if (next == _Panel.audio && !_casting) _refreshSelectedTracks();
     if (next == _Panel.episodes) _panelSeason = _episodes.where((e) => e.extId == _item.extId).firstOrNull?.season;
     if (next == _Panel.channels) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1624,6 +1655,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           tooltip: 'Audio et sous-titres (A / S)',
                           active: _panel == _Panel.audio,
                           onTap: () => _setPanel(_Panel.audio),
+                        )
+                      else if (_cast.subtitles != null)
+                        PlayerTextButton(
+                          icon: Icons.subtitles_outlined,
+                          label: 'Sous-titres',
+                          tooltip: 'Sous-titres sur la télé (S)',
+                          active: _panel == _Panel.audio,
+                          onTap: () => _setPanel(_Panel.audio),
                         ),
                       if (_isLive)
                         QualityButton(
@@ -1760,6 +1799,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
             onClose: () => _setPanel(_panel),
           ),
         ];
+      case _Panel.audio when _casting:
+        return [
+          Positioned.fill(child: GestureDetector(onTap: () => _setPanel(_panel))),
+          CastSubtitlesPanel(
+            cast: _cast,
+            scale: _s.settings.subtitleScale,
+            onScale: _setSubtitleScale,
+            onClose: () => _setPanel(_panel),
+          ),
+        ];
       case _Panel.audio:
         return [
           Positioned.fill(child: GestureDetector(onTap: () => _setPanel(_panel))),
@@ -1770,11 +1819,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             onAudio: _selectAudio,
             onSubtitle: _selectSubtitle,
             subtitleScale: _s.settings.subtitleScale,
-            onSubtitleScale: (v) {
-              _s.settings.update((s) => s.subtitleScale = v);
-              _ps.setProp('sub-scale', '$v');
-              setState(() {});
-            },
+            onSubtitleScale: _setSubtitleScale,
             onClose: () => _setPanel(_panel),
             extra: [
               if (!_isLive)

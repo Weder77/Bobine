@@ -15,8 +15,9 @@ abstract class RangeReader {
   /// [length] bytes from [offset]; fewer only at the end of the file.
   Future<Uint8List> read(int offset, int length);
 
-  /// Lets go of the connection kept open between two reads: the provider may
-  /// allow a single one. The next read opens another.
+  /// Ends the read in progress, if any, and lets go of the connection kept
+  /// open between two reads: the provider may allow a single one. The next
+  /// read opens another.
   void release();
 
   /// Ends the reads, the one in progress included.
@@ -73,6 +74,7 @@ class HttpRangeReader implements RangeReader {
 
   HttpClient? _client;
   bool _closed = false;
+  int _releases = 0;
 
   /// Where the provider redirected to, asked directly from then on.
   Uri? _final;
@@ -87,8 +89,9 @@ class HttpRangeReader implements RangeReader {
 
   @override
   Future<Uint8List> read(int offset, int length) async {
+    final releases = _releases;
     for (var attempt = 0; ; attempt++) {
-      if (_closed) throw const SubtitleException(SubtitleException.network);
+      if (_closed || releases != _releases) throw const SubtitleException(SubtitleException.network);
       try {
         return await _fetch(offset, length);
       } on SubtitleException {
@@ -96,7 +99,8 @@ class HttpRangeReader implements RangeReader {
       } catch (_) {
         // An address given for a moment only: asked again from the start.
         _final = null;
-        if (_closed || attempt >= pauses.length) throw const SubtitleException(SubtitleException.network);
+        final over = _closed || releases != _releases || attempt >= pauses.length;
+        if (over) throw const SubtitleException(SubtitleException.network);
         await Future<void>.delayed(pauses[attempt]);
       }
     }
@@ -156,6 +160,7 @@ class HttpRangeReader implements RangeReader {
 
   @override
   void release() {
+    _releases++;
     _client?.close(force: true);
     _client = null;
   }

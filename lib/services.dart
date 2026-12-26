@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'cast/cast_keep_awake.dart';
 import 'cast/cast_log.dart';
+import 'cast/cast_media.dart' show isLocalMedia;
 import 'cast/cast_service.dart';
 import 'core/app_log.dart';
 import 'core/legacy.dart';
@@ -26,6 +27,7 @@ import 'features/updater.dart';
 import 'player/pip.dart';
 import 'player/playback_tracker.dart';
 import 'player/player_service.dart';
+import 'player/seek_preview.dart' show spareConnection;
 import 'sync/sync_engine.dart';
 import 'sync/sync_service.dart';
 import 'ui/widgets/net_image.dart';
@@ -152,7 +154,12 @@ class AppServices {
     );
     final player = PlayerService(settings, mpvCache.path)..init();
     late final AppServices services;
-    final cast = CastService(describe: (item) => services._castTitles(item));
+    final cast = CastService(
+      describe: (item) => services._castTitles(item),
+      spareConnection: (item) => services._spareConnection(item),
+      subtitleLanguages: () => settings.subtitleLang,
+      subtitleScale: () => settings.subtitleScale,
+    );
     final tracker = PlaybackTracker(player, repo, onSaved: library.userChanged, cast: cast);
     final pip = PipController(player, cast);
     CastKeepAwake(cast, localPlaying: () => player.isPlaying);
@@ -468,6 +475,14 @@ class AppServices {
     if (c == null) return (item.title, null);
     return (channelName(c), epg.now(c)?.title);
   }
+
+  /// Whether the provider lets [item] be read (its subtitles) while the TV
+  /// plays it: the same rule as the picture shown over the progress bar.
+  bool _spareConnection(PlayItem item) => spareConnection(
+    local: isLocalMedia(item.url),
+    maxConnections: int.tryParse('${repo.source(item.sourceId)?.accountInfo?['max_connections'] ?? ''}'),
+    inUse: 1 + recordings.activeCount.value,
+  );
 
   void toggleFavorite(ContentKind kind, String extId, int sourceId) {
     repo.toggleFavorite(sourceId, kind, extId);

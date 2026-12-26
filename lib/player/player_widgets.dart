@@ -1,5 +1,6 @@
 import 'package:media_kit/media_kit.dart';
 
+import '../cast/cast_subtitles.dart';
 import '../core/format.dart';
 import '../core/language.dart';
 
@@ -28,4 +29,14 @@ String subtitleTrackLabel(SubtitleTrack t, int index) {
   if (t.id == 'no') return 'Désactivés';
   final d = subtitleTrackDetail(t);
   return d.isEmpty ? subtitleTrackTitle(t, index) : '${subtitleTrackTitle(t, index)} · $d';
+}
+
+/// What the TV is asked to show when the film goes from here to there: the
+/// track [selected] by mpv among [tracks] (its id, empty or "no" for none).
+SubtitleChoice subtitleChoiceOf(List<SubtitleTrack> tracks, String selected) {
+  final subs = tracks.where((t) => t.id != 'auto' && t.id != 'no').toList();
+  // Nothing opened here yet, or a film without subtitles: nothing was chosen.
+  if (subs.isEmpty) return const SubtitleAuto();
+  final i = subs.indexWhere((t) => t.id == selected);
+  return i < 0 ? const SubtitleOff() : SubtitlePick(i, language: subs[i].language);
 }

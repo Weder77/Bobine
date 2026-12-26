@@ -1,17 +1,23 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/language.dart';
 import '../core/text.dart';
 import '../player/player_service.dart';
 import 'cast_device.dart';
 import 'cast_media.dart';
 import 'cast_session.dart';
+import 'cast_subtitles.dart';
 import 'chromecast.dart';
 import 'dlna.dart';
 import 'mdns.dart';
+import 'range_reader.dart';
 import 'relay.dart';
 import 'ssdp.dart';
+import 'subtitle_file.dart';
+import 'subtitle_text.dart';
 
 /// Sends what is playing to a TV of the local network (Chromecast or DLNA)
 /// and keeps the remote playback in sync for the player's controls.
@@ -26,7 +32,22 @@ class CastService extends ChangeNotifier {
     this.sessionFactory,
     this.browsers,
     this.loadTimeout = const Duration(seconds: 45),
+    this.spareConnection,
+    this.subtitleLanguages,
+    this.subtitleScale,
+    this.readerFor,
   }) : _relay = relay ?? CastRelay();
+
+  /// Whether the provider lets a film be read while the TV plays it (some
+  /// accounts allow a single connection). Yes when not told.
+  final bool Function(PlayItem item)? spareConnection;
+
+  /// Preferred languages of the subtitles ("fr,en") and their size.
+  final String Function()? subtitleLanguages;
+  final double Function()? subtitleScale;
+
+  /// Tests: how the subtitles of a film are read.
+  final RangeReader Function(PlayItem item)? readerFor;
 
   /// A stream the TV has not started after this long is an error.
   final Duration loadTimeout;
@@ -184,8 +205,17 @@ class CastService extends ChangeNotifier {
     CastProtocol.dlna => DlnaSession(d),
   };
 
-  /// Connects to [d] and plays [it] there from [start].
-  Future<void> start(CastDevice d, PlayItem it, {Duration? start}) async {
+  /// Connects to [d] and plays [it] there from [start], with [subtitle] (by
+  /// default those already chosen on the TV, else [SubtitleAuto]).
+  Future<void> start(CastDevice d, PlayItem it, {Duration? start, SubtitleChoice? subtitle}) {
+    if (subtitle != null || _device == null) {
+      _choice = subtitle ?? const SubtitleAuto();
+      _choiceUrl = it.url;
+    }
+    return _start(d, it, start: start);
+  }
+
+  Future<void> _start(CastDevice d, PlayItem it, {Duration? start}) async {
     // Same device again: the old connection must be gone before the new one
     // starts the player on the TV.
     if (_device != null) await _disconnect(stopRemote: _device != d, wait: _device == d);
@@ -198,6 +228,7 @@ class CastService extends ChangeNotifier {
     notifyListeners();
     final session = (sessionFactory ?? _create)(d);
     _session = session;
+    _sent = false;
     try {
       await session.connect();
       if (gen != _generation) {
@@ -251,7 +282,9 @@ class CastService extends ChangeNotifier {
   Future<void> _load(PlayItem it, Duration? start, int gen, int seq) async {
     final session = _session!;
     final d = _device!;
+    _endWaiting();
     if (!it.canOpen) throw CastException(PlayerService.refusedMessage);
+    bool current() => gen == _generation && seq == _loadSeq;
     item.value = it;
     _lastStart = start;
     _started = false;
@@ -266,13 +299,15 @@ class CastService extends ChangeNotifier {
     if (_viaRelay && host == null) {
       throw CastException('Adresse de cet ordinateur introuvable sur le réseau de la télé.');
     }
+    await _prepareSubtitles(session, it, start, current);
+    if (!current()) return;
     final (title, subtitle) = describe?.call(it) ?? (it.title, it.subtitle);
     // A TV that answers "Illegal MIME-type" (714) gets the other spellings
     // of the same format it may know.
     final types = session.contentTypesFor(address, live: it.isLive);
     for (final (i, contentType) in types.indexed) {
       // A newer load took over: its relay address must not be cleared.
-      if (gen != _generation || seq != _loadSeq) return;
+      if (!current()) return;
       var url = address;
       if (_viaRelay) {
         _relay.clear();
@@ -280,26 +315,226 @@ class CastService extends ChangeNotifier {
         _hitsAtLoad = _relay.hits;
         _unreachedLogged = false;
       }
-      if (gen != _generation || seq != _loadSeq) return;
-      final media = CastMedia(
+      final texts = _viaRelay ? await _publishSubtitles(host!) : const <CastTextTrack>[];
+      if (!current()) return;
+      CastMedia media(List<CastTextTrack> texts) => CastMedia(
         url: url,
         contentType: contentType,
         live: it.isLive,
         title: title,
         subtitle: subtitle,
         image: it.image,
+        textTracks: texts,
+        activeText: texts.isEmpty ? null : _subs?.readyId,
+        textScale: subtitleScale?.call() ?? 1,
       );
       final via = _viaRelay ? ' (relais ${Uri.parse(url).authority})' : '';
       debugPrint('Cast : ${d.kindLabel} « ${d.name} » ← ${redactCredentials(address)}$via');
+      final from = it.isLive ? null : start;
+      _sent = true;
+      _shownText = texts.isEmpty ? null : _subs?.readyId;
       try {
-        await session.load(media, start: it.isLive ? null : start);
+        await session.load(media(texts), start: from);
         return;
       } on CastException catch (e) {
+        // Subtitles never keep a film from playing: once more without them.
+        if (texts.isNotEmpty && e.detail == 'LOAD_FAILED' && current()) {
+          debugPrint('Cast : film refusé avec des sous-titres, essai sans');
+          _shownText = null;
+          await session.load(media(const []), start: from);
+          _subs
+            ?..choose(null)
+            ..notice = SubtitleException.refused;
+          notifyListeners();
+          return;
+        }
         if (e.code != 714 || i == types.length - 1) rethrow;
         debugPrint('Cast : type $contentType refusé, essai avec ${types[i + 1]}');
       }
     }
   }
+
+  // ------------------------------------------------------------ subtitles
+
+  CastSubtitles? _subs;
+
+  /// Subtitles of the film on the TV; null when they cannot be sent: live
+  /// channels, DLNA TVs, direct mode.
+  CastSubtitles? get subtitles => _subs;
+  SubtitleChoice _choice = const SubtitleAuto();
+
+  /// Film [_choice] was made for.
+  String? _choiceUrl;
+
+  /// The film waits: its header, then its subtitles, are being read.
+  bool _preparing = false;
+  Completer<void>? _skip;
+
+  /// Something was sent to the TV on this connection.
+  bool _sent = false;
+
+  /// Track of subtitles the TV was told to show.
+  int? _shownText;
+
+  /// The film waits for its subtitles (see [skipSubtitles]).
+  bool get waitingForSubtitles => _skip != null;
+
+  /// Reads which subtitles [it] has, and those chosen: along with the film,
+  /// or before it when the provider allows a single connection.
+  Future<void> _prepareSubtitles(CastSession session, PlayItem it, Duration? start, bool Function() current) async {
+    if (session is! CastTextSession || !_viaRelay || it.isLive || it.isReplay || isHlsUrl(it.url)) {
+      return _dropSubtitles();
+    }
+    if (_subs?.url != it.url) _dropSubtitles();
+    final subs = _subs ??= _subtitlesOf(it);
+    final spare = spareConnection?.call(it) ?? true;
+    _preparing = true;
+    try {
+      // The TV still reads the film before.
+      if (!spare && _sent) await session.stop().timeout(const Duration(seconds: 4)).catchError((Object _) {});
+      if (!current()) return;
+      await subs.open(timeout: const Duration(seconds: 8));
+      if (!current()) return;
+      subs.choose(_pick(subs));
+      if (subs.problem != null && _choice is SubtitlePick) subs.notice = subs.problem;
+      if (subs.notice != null) debugPrint('Cast : ${subs.notice}');
+      if (subs.complete) return;
+      final reading = subs.read(start ?? Duration.zero);
+      if (spare) return unawaited(reading);
+      final skip = _skip = Completer<void>();
+      notifyListeners();
+      await Future.any([reading, skip.future]);
+    } finally {
+      if (current()) {
+        _preparing = false;
+        _skip = null;
+        _loadedAt = DateTime.now();
+        notifyListeners();
+      }
+    }
+  }
+
+  CastSubtitles _subtitlesOf(PlayItem it) {
+    late final CastSubtitles subs;
+    return subs = CastSubtitles(it.url, readerFor?.call(it) ?? RangeReader.open(it.url, userAgent: it.userAgent), () {
+      if (!identical(subs, _subs)) return;
+      notifyListeners();
+      unawaited(_syncText());
+    });
+  }
+
+  int? _pick(CastSubtitles subs) {
+    switch (_choice) {
+      case SubtitleOff():
+        return null;
+      case SubtitlePick(:final index, :final language) when _choiceUrl == subs.url:
+        // The film knows the language when the player did not.
+        if (language == null) _choice = SubtitlePick(index, language: subs.tracks.elementAtOrNull(index)?.language);
+        return index;
+      case SubtitlePick(:final index, :final language):
+        // Another film (the next episode): the same language.
+        final same = subs.find([language], near: index);
+        if (same != null) {
+          _choice = SubtitlePick(same, language: language);
+          _choiceUrl = subs.url;
+        }
+        return same;
+      case SubtitleAuto():
+        return subs.find((subtitleLanguages?.call() ?? '').split(',')) ??
+            subs.tracks.where((t) => t.isDefault).firstOrNull?.index;
+    }
+  }
+
+  Future<List<CastTextTrack>> _publishSubtitles(InternetAddress host) async {
+    final subs = _subs;
+    if (subs == null) return const [];
+    return [
+      for (final t in subs.tracks)
+        if (t.kind == SubtitleKind.text)
+          for (final id in [CastSubtitles.partId(t.index), CastSubtitles.wholeId(t.index)])
+            CastTextTrack(
+              id: id,
+              url: await _relay.publishText(() => subs.text(id), host: host),
+              name: subs.name(t.index),
+              language: languageTag(t.language) ?? 'und',
+            ),
+    ];
+  }
+
+  /// Tells the TV what to show, once it plays, when that changed.
+  Future<void> _syncText({bool force = false}) async {
+    final session = _session;
+    final subs = _subs;
+    if (session is! CastTextSession || subs == null || !_started || _preparing) return;
+    final want = subs.readyId;
+    if (want == _shownText && !(force && want != null)) return;
+    final before = _shownText;
+    _shownText = want;
+    try {
+      await (session as CastTextSession).showText(want, scale: subtitleScale?.call() ?? 1);
+    } catch (e) {
+      if (!identical(subs, _subs) || _shownText != want) return;
+      debugPrint('Cast : sous-titres refusés : ${redactCredentials('$e')}');
+      _shownText = before;
+      if (want != null) {
+        subs
+          ..choose(null)
+          ..notice = SubtitleException.refused;
+      }
+      notifyListeners();
+    }
+  }
+
+  /// Shows the track of rank [track] on the TV; null for none.
+  Future<void> selectSubtitle(int? track) async {
+    final subs = _subs;
+    final it = item.value;
+    if (subs == null || it == null) return;
+    if (track == null) {
+      _choice = const SubtitleOff();
+    } else {
+      _choice = SubtitlePick(track, language: subs.tracks.elementAtOrNull(track)?.language);
+      _choiceUrl = it.url;
+    }
+    subs.choose(track);
+    notifyListeners();
+    // Nothing to wait for any more, or something else.
+    if (waitingForSubtitles) return subs.complete ? _endWaiting() : load(it, start: _lastStart);
+    await _syncText();
+    if (subs.complete || !identical(subs, _subs)) return;
+    final from = _resumeAt;
+    if (spareConnection?.call(it) ?? true) return subs.read(from ?? Duration.zero);
+    // A single connection: the film gives it back while they are read, then
+    // goes on from where it was.
+    await load(it, start: from);
+  }
+
+  /// Starts the film without waiting for its subtitles.
+  void skipSubtitles() {
+    if (!waitingForSubtitles) return;
+    _choice = const SubtitleOff();
+    _subs?.choose(null);
+    _endWaiting();
+  }
+
+  /// The size of the subtitles changed in the settings.
+  void subtitleScaleChanged() => unawaited(_syncText(force: true));
+
+  void _endWaiting() {
+    final skip = _skip;
+    _skip = null;
+    _preparing = false;
+    if (skip != null && !skip.isCompleted) skip.complete();
+  }
+
+  void _dropSubtitles() {
+    _subs?.close();
+    _subs = null;
+    _shownText = null;
+  }
+
+  /// Where to send the film again from: a TV that never started reports 0.
+  Duration? get _resumeAt => position > const Duration(seconds: 5) ? position : _lastStart;
 
   /// Tries again after an error; [viaRelay] switches the way the TV gets the stream.
   Future<void> retry({bool? viaRelay}) async {
@@ -308,9 +543,9 @@ class CastService extends ChangeNotifier {
     if (d == null || it == null) return;
     if (viaRelay != null) setDirect(d, !viaRelay);
     Duration? from;
-    if (!it.isLive) from = position > const Duration(seconds: 5) ? position : _lastStart;
+    if (!it.isLive) from = _resumeAt;
     await _disconnect(stopRemote: false, wait: true);
-    await start(d, it, start: from);
+    await _start(d, it, start: from);
   }
 
   /// Stops casting; returns where the film or episode was on the TV.
@@ -325,12 +560,15 @@ class CastService extends ChangeNotifier {
       pos = _started ? position : _lastStart;
       if (pos == Duration.zero) pos = null;
     }
+    _dropSubtitles();
     await _disconnect(stopRemote: true);
     return pos;
   }
 
   Future<void> _disconnect({required bool stopRemote, bool wait = false}) async {
     _generation++;
+    _endWaiting();
+    _subs?.stop();
     _poll?.cancel();
     _poll = null;
     _volumeTimer?.cancel();
@@ -366,7 +604,7 @@ class CastService extends ChangeNotifier {
       final session = _session;
       if (_polling || gen != _generation || session == null) return;
       // A stream the TV never starts.
-      if (_status.state == RemoteState.loading && DateTime.now().difference(_loadedAt) > loadTimeout) {
+      if (!_preparing && _status.state == RemoteState.loading && DateTime.now().difference(_loadedAt) > loadTimeout) {
         _fail(CastException(_unreached ?? "La télé n'arrive pas à lire ce flux."));
         return;
       }
@@ -405,6 +643,8 @@ class CastService extends ChangeNotifier {
       if (why != null) s = s.copyWith(error: why);
     }
     if (_error != null && s.state != RemoteState.playing) return;
+    // Still about the film before.
+    if (_preparing && s.state != RemoteState.error) return;
     // Just after a seek, the TV may still report the old position.
     if (DateTime.now().isBefore(_holdUntil) && s.state != RemoteState.error) s = s.copyWith(position: position);
     final before = _status.state;
@@ -415,6 +655,7 @@ class CastService extends ChangeNotifier {
     }
     if (s.state == RemoteState.ended && before != RemoteState.ended) _ended++;
     notifyListeners();
+    if (s.state == RemoteState.playing && before != RemoteState.playing) unawaited(_syncText());
   }
 
   void _fail(Object e) {

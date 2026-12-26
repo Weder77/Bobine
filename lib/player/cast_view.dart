@@ -7,6 +7,8 @@ import '../cast/cast_device.dart';
 import '../cast/cast_media.dart';
 import '../cast/cast_service.dart';
 import '../cast/cast_session.dart';
+import '../cast/cast_subtitles.dart';
+import '../cast/subtitle_file.dart';
 import '../core/theme.dart';
 import '../ui/widgets/common.dart';
 import '../ui/widgets/net_image.dart';
@@ -17,6 +19,7 @@ String castStateLabel(CastService c) {
   if (c.connecting) return 'Connexion à la télé…';
   final error = c.error;
   if (error != null) return error;
+  if (c.waitingForSubtitles) return 'Préparation des sous-titres…${_percent(c.subtitles)}';
   return switch (c.status.state) {
     RemoteState.loading => 'Ouverture du flux sur la télé…',
     RemoteState.buffering => 'Mise en mémoire sur la télé…',
@@ -27,6 +30,21 @@ String castStateLabel(CastService c) {
     RemoteState.error => 'Erreur de lecture',
   };
 }
+
+/// Which subtitles the TV shows, or why it shows none; null when there is
+/// nothing to say.
+String? castSubtitleLabel(CastService c) {
+  final subs = c.subtitles;
+  if (subs == null || c.waitingForSubtitles) return null;
+  final notice = subs.notice;
+  if (notice != null) return notice;
+  final track = subs.chosen;
+  if (track == null) return null;
+  final name = 'Sous-titres : ${subs.name(track)}';
+  return subs.readyId == null ? '$name, en préparation…${_percent(subs)}' : name;
+}
+
+String _percent(CastSubtitles? s) => s?.progress == null ? '' : ' ${(s!.progress! * 100).floor()} %';
 
 IconData castDeviceIcon(CastDevice d) => d.protocol == CastProtocol.chromecast ? Icons.cast_rounded : Icons.tv_rounded;
 
@@ -205,6 +223,96 @@ class _DeviceRow extends StatelessWidget {
   );
 }
 
+// -------------------------------------------------------------- subtitles
+
+/// "Sous-titres" while a Chromecast plays a film: its tracks and their size.
+class CastSubtitlesPanel extends StatelessWidget {
+  const CastSubtitlesPanel({
+    super.key,
+    required this.cast,
+    required this.scale,
+    required this.onScale,
+    required this.onClose,
+  });
+  final CastService cast;
+  final double scale;
+  final ValueChanged<double> onScale;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: cast,
+    builder: (context, _) {
+      final subs = cast.subtitles;
+      final tracks = subs?.tracks ?? const <SubtitleTrackInfo>[];
+      final note = subs?.notice ?? (tracks.isEmpty ? _empty(subs) : null);
+      return PlayerSidePanel(
+        right: true,
+        width: 420,
+        kicker: 'Sur la télé',
+        title: 'Sous-titres',
+        onClose: onClose,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(24, 4, 24, 28),
+          children: [
+            if (tracks.isNotEmpty)
+              panelSection('Langue', [
+                PanelChoice(
+                  label: 'Désactivés',
+                  selected: subs!.chosen == null,
+                  onTap: () => cast.selectSubtitle(null),
+                ),
+                for (final t in tracks)
+                  PanelChoice(
+                    label: subs.name(t.index),
+                    detail: switch (t.kind) {
+                      SubtitleKind.image => 'Images',
+                      SubtitleKind.other => 'Format non géré',
+                      SubtitleKind.text => t.index == subs.chosen ? _percent(subs).trim() : null,
+                    },
+                    selected: t.index == subs.chosen,
+                    onTap: t.kind == SubtitleKind.text ? () => cast.selectSubtitle(t.index) : null,
+                  ),
+              ]),
+            if (note != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+                child: Text(note, style: const TextStyle(fontSize: 14, height: 1.45, color: DarkColors.textSoft)),
+              ),
+            if (tracks.any((t) => t.kind == SubtitleKind.image))
+              const Padding(
+                padding: EdgeInsets.fromLTRB(10, 8, 10, 0),
+                child: Text(
+                  'Les sous-titres en images ne s’affichent pas sur Chromecast.',
+                  style: TextStyle(fontSize: 12.5, height: 1.45, color: DarkColors.faint),
+                ),
+              ),
+            if (tracks.any((t) => t.kind == SubtitleKind.text)) ...[
+              const SizedBox(height: 26),
+              panelSection('Taille des sous-titres', [
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: PanelSegments<double>(
+                    value: TracksSidePanel.scales
+                        .map((s) => s.$1)
+                        .reduce((a, b) => (a - scale).abs() < (b - scale).abs() ? a : b),
+                    options: TracksSidePanel.scales,
+                    onChanged: onScale,
+                  ),
+                ),
+              ]),
+            ],
+          ],
+        ),
+      );
+    },
+  );
+
+  static String _empty(CastSubtitles? subs) =>
+      subs?.problem ?? 'Ce film n’a pas de sous-titres que Bobine peut envoyer à la télé.';
+}
+
 // ------------------------------------------------------------ full screen
 
 /// Takes the place of the video while the TV plays it.
@@ -333,6 +441,19 @@ class CastRemoteView extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (!failed && !stopped && castSubtitleLabel(cast) != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      castSubtitleLabel(cast)!,
+                      textAlign: TextAlign.center,
+                      maxLines: 3,
+                      style: const TextStyle(fontSize: 13.5, height: 1.4, color: DarkColors.muted),
+                    ),
+                  ],
+                  if (cast.waitingForSubtitles && !failed) ...[
+                    const SizedBox(height: 22),
+                    OutlinedButton(onPressed: cast.skipSubtitles, child: const Text('Lancer sans sous-titres')),
+                  ],
                   if (failed || stopped) ...[
                     const SizedBox(height: 22),
                     Wrap(

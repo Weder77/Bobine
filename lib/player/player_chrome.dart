@@ -833,23 +833,26 @@ class MiniGuide extends StatelessWidget {
 }
 
 /// One choice of a panel list: check mark when chosen.
-class _Choice extends StatelessWidget {
-  const _Choice({required this.label, required this.selected, required this.onTap, this.detail});
+class PanelChoice extends StatelessWidget {
+  const PanelChoice({super.key, required this.label, required this.selected, required this.onTap, this.detail});
   final String label;
   final String? detail;
   final bool selected;
-  final VoidCallback onTap;
+
+  /// Null for a line that cannot be chosen.
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) => HoverBuilder(
     onActivate: onTap,
+    cursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
     focusRingRadius: 8,
     builder: (context, hover) => GestureDetector(
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
         decoration: BoxDecoration(
-          color: hover ? const Color(0x0FFFFFFF) : Colors.transparent,
+          color: hover && onTap != null ? const Color(0x0FFFFFFF) : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
         ),
         child: Row(
@@ -868,7 +871,11 @@ class _Choice extends StatelessWidget {
                   fontSize: 15,
                   fontWeight: FontWeight.w500,
                   height: 1.2,
-                  color: selected ? DarkColors.text : DarkColors.muted,
+                  color: selected
+                      ? DarkColors.text
+                      : onTap == null
+                      ? DarkColors.faint
+                      : DarkColors.muted,
                 ),
               ),
             ),
@@ -883,7 +890,8 @@ class _Choice extends StatelessWidget {
   );
 }
 
-Widget _section(String title, List<Widget> children) => Column(
+/// Titled group of a side panel.
+Widget panelSection(String title, List<Widget> children) => Column(
   crossAxisAlignment: CrossAxisAlignment.start,
   children: [
     Padding(
@@ -986,10 +994,10 @@ class TracksSidePanel extends StatelessWidget {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(24, 4, 24, 28),
         children: [
-          _section('Audio', [
-            if (audio.isEmpty) const _Choice(label: 'Piste unique', selected: true, onTap: _noop),
+          panelSection('Audio', [
+            if (audio.isEmpty) const PanelChoice(label: 'Piste unique', selected: true, onTap: _noop),
             for (var i = 0; i < audio.length; i++)
-              _Choice(
+              PanelChoice(
                 label: audioTrackTitle(audio[i], i),
                 detail: audioTrackDetail(audio[i]),
                 selected: audio[i].id == audioId || (audio.length == 1),
@@ -997,10 +1005,10 @@ class TracksSidePanel extends StatelessWidget {
               ),
           ]),
           const SizedBox(height: 26),
-          _section('Sous-titres', [
-            _Choice(label: 'Désactivés', selected: noSub, onTap: () => onSubtitle(SubtitleTrack.no())),
+          panelSection('Sous-titres', [
+            PanelChoice(label: 'Désactivés', selected: noSub, onTap: () => onSubtitle(SubtitleTrack.no())),
             for (var i = 0; i < subs.length; i++)
-              _Choice(
+              PanelChoice(
                 label: subtitleTrackTitle(subs[i], i),
                 detail: subtitleTrackDetail(subs[i]),
                 selected: subs[i].id == subtitleId,
@@ -1008,7 +1016,7 @@ class TracksSidePanel extends StatelessWidget {
               ),
           ]),
           const SizedBox(height: 26),
-          _section('Taille des sous-titres', [
+          panelSection('Taille des sous-titres', [
             const SizedBox(height: 4),
             Align(
               alignment: Alignment.centerLeft,
@@ -1026,7 +1034,7 @@ void _noop() {}
 
 /// Section of [TracksSidePanel] with segments.
 Widget panelSegmentsSection<T>(String title, T value, List<(T, String)> options, ValueChanged<T> onChanged) =>
-    _section(title, [
+    panelSection(title, [
       const SizedBox(height: 4),
       Align(
         alignment: Alignment.centerLeft,
