@@ -56,6 +56,15 @@ class RefusingTv implements CastSession {
   Future<void> close() async {}
 }
 
+/// A DLNA TV that plays whatever it is sent: it takes a film, not subtitles.
+class PlainTv extends RefusingTv {
+  PlainTv(super.device);
+  @override
+  Future<void> load(CastMedia media, {Duration? start}) async => loaded.add(media);
+  @override
+  Future<RemoteStatus> poll() async => RemoteStatus(state: RemoteState.playing);
+}
+
 /// A Chromecast that plays whatever it is sent.
 class PlayingTv implements CastSession, CastTextSession {
   PlayingTv(this.device);
@@ -202,6 +211,77 @@ void main() {
     await show(_film('http://host:8080/movie/jean/s3cret/9.mkv'));
     expect(tv.loaded.single.url, contains('s3cret'));
 
+    await tester.runAsync(cast.stop);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a DLNA TV: the screen says how to keep the subtitles and the language', (tester) async {
+    Future<CastService> show(CastDevice device, PlayItem item, CastSession Function(CastDevice) session) async {
+      final cast = CastService(sessionFactory: session);
+      await tester.runAsync(() => cast.start(device, item));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: CastRemoteView(cast: cast, image: null, onRetry: ({bool? viaRelay}) {}, onStop: () {}),
+          ),
+        ),
+      );
+      await tester.pump();
+      return cast;
+    }
+
+    final hint = find.textContaining('ne suivent pas sur une télé DLNA');
+    const url = 'https://cdn.example/film.mkv';
+
+    final cast = await show(_tv, _film(url), PlainTv.new);
+    expect(hint, findsOneWidget);
+    expect(castNoSubtitles(cast), 'Bobine n’envoie pas les sous-titres à une télé DLNA');
+    expect(castMirrorHint(cast, windows: true), contains('Windows + K'));
+    expect(castMirrorHint(cast, windows: false), isNot(contains('Windows')));
+    await tester.runAsync(cast.stop);
+
+    // A film that does not play has a more pressing problem.
+    final refused = await show(_tv, _film(url), RefusingTv.new);
+    expect(hint, findsNothing);
+    await tester.runAsync(refused.stop);
+
+    // A channel has no subtitles chosen here to lose.
+    final live = await show(
+      _tv,
+      PlayItem(kind: ContentKind.live, sourceId: 1, extId: '3', url: 'https://cdn.example/3.ts', title: 'Une chaîne'),
+      PlainTv.new,
+    );
+    expect(hint, findsNothing);
+    await tester.runAsync(live.stop);
+
+    // A Chromecast gets them.
+    final google = await show(_chromecast, _film(url), PlayingTv.new);
+    expect(hint, findsNothing);
+    expect(castNoSubtitles(google), contains('Chromecast'));
+    await tester.runAsync(google.stop);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a small window: what does not fit is scrolled to', (tester) async {
+    tester.view.physicalSize = const Size(800, 420);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final cast = CastService(sessionFactory: PlainTv.new);
+    await tester.runAsync(() => cast.start(_tv, _film('https://cdn.example/film.mkv')));
+    var stopped = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: CastRemoteView(cast: cast, image: null, onRetry: ({bool? viaRelay}) {}, onStop: () => stopped = true),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    final stop = find.text('Arrêter et regarder sur cet ordinateur');
+    await tester.ensureVisible(stop);
+    await tester.tap(stop);
+    expect(stopped, isTrue);
     await tester.runAsync(cast.stop);
     await tester.pumpWidget(const SizedBox());
   });

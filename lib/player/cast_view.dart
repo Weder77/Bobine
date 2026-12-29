@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -45,6 +46,27 @@ String? castSubtitleLabel(CastService c) {
   if (subs.readyId == null) return '$name, en préparation…${_percent(subs)}';
   // Those of the next minutes show, those of the rest of the film do not yet.
   return subs.progress == null ? name : '$name (la suite arrive…${_percent(subs)})';
+}
+
+/// Why the "Subtitles" key has nothing to offer while casting.
+String castNoSubtitles(CastService c) {
+  if (c.device?.protocol != CastProtocol.chromecast) return 'Bobine n’envoie pas les sous-titres à une télé DLNA';
+  return c.viaRelay
+      ? 'Pas de sous-titres pour ce flux sur Chromecast'
+      : 'Pas de sous-titres en direct : la vidéo doit passer par cet ordinateur';
+}
+
+/// How to keep the subtitles and the language chosen here on a DLNA TV, which
+/// is only given the film: some (Philips) show no subtitles at all for a video
+/// sent by a computer. Null when there is nothing to say.
+String? castMirrorHint(CastService c, {bool? windows}) {
+  final item = c.item.value;
+  if (c.device?.protocol != CastProtocol.dlna || item == null || item.isLive) return null;
+  final how = (windows ?? Platform.isWindows)
+      ? 'appuie sur Windows + K et choisis la télé'
+      : 'recopie l’écran de cet ordinateur sur la télé';
+  return 'Les sous-titres et la langue choisis ici ne suivent pas sur une télé DLNA. '
+      'Pour les garder : arrête la diffusion, $how, puis regarde ici en plein écran.';
 }
 
 String _percent(CastSubtitles? s) => s?.progress == null ? '' : ' ${(s!.progress! * 100).floor()} %';
@@ -413,7 +435,7 @@ class CastRemoteView extends StatelessWidget {
             ),
           ),
           Center(
-            child: Padding(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 48),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -470,6 +492,17 @@ class CastRemoteView extends StatelessWidget {
                       textAlign: TextAlign.center,
                       maxLines: 3,
                       style: const TextStyle(fontSize: 13.5, height: 1.4, color: DarkColors.muted),
+                    ),
+                  ],
+                  if (!failed && !stopped && castMirrorHint(cast) != null) ...[
+                    const SizedBox(height: 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      child: Text(
+                        castMirrorHint(cast)!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 13.5, height: 1.4, color: DarkColors.muted),
+                      ),
                     ),
                   ],
                   if (cast.waitingForSubtitles && !failed) ...[

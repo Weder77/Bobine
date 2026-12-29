@@ -628,14 +628,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   /// While casting, the panel: another language may take a while to come.
   void _castSubtitles() {
     if (_cast.subtitles != null) return _setPanel(_Panel.audio);
-    if (_cast.device?.protocol != CastProtocol.chromecast) {
-      return _flash('Les sous-titres se choisissent sur la télé');
-    }
-    _flash(
-      _cast.viaRelay
-          ? 'Pas de sous-titres pour ce flux sur Chromecast'
-          : 'Pas de sous-titres en direct : la vidéo doit passer par cet ordinateur',
-    );
+    _flash(castNoSubtitles(_cast));
   }
 
   void _cycleSubtitles() {
